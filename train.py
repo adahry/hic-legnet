@@ -159,9 +159,9 @@ def evaluate(model, dataloader, criterion, device, target_names):
 
 def main():
     # Pipeline configurations
-    MAPPING_CSV = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_1000bp/hic_anchor_mapping.csv"
-    FASTA_FILE  = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_1000bp/hic_anchor_sequences.fasta"
-    CHECKPOINT_DIR = "/home/ada_h/hic_mesc_project/model_results/checkpoints_1000bp_attention_pooling"
+    MAPPING_CSV = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_mapping.csv"
+    FASTA_FILE  = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_sequences.fasta"
+    CHECKPOINT_DIR = "/home/ada_h/hic_mesc_project/model_results/checkpoints_200bp_attention_pooling_dilatation"
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
     BEST_MODEL_PATH = os.path.join(CHECKPOINT_DIR, "best_paired_legnet.pt")

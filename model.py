@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # =====================================================================
-# 1. LEGNET BUILDING BLOCKS (Convolutional Backbone)
+# 1. ATTENTION POOLING & SQUEEZE-EXCITE
 # =====================================================================
 
 class SqueezeExcite(nn.Module):
@@ -15,33 +15,50 @@ class SqueezeExcite(nn.Module):
         self.fc2 = nn.Linear(reduced, channels)
 
     def forward(self, x):
-        # x shape: (B, C, L)
-        b, c, _ = x.size()
         se = x.mean(dim=-1) # Global average pooling
         se = F.silu(self.fc1(se))
         se = torch.sigmoid(self.fc2(se)).unsqueeze(-1)
         return x * se
 
+
 class AttentionPooling1d(nn.Module):
-    """Learns which spatial regions of the sequence to focus on."""
+    """
+    Attention-based Pooling to replace flat global average pooling.
+    Learns spatial weights over sequence length (L) to focus on motif peaks
+    and ignore uninformative background DNA in longer 500bp/1000bp windows.
+    """
     def __init__(self, in_channels):
         super().__init__()
         self.attn = nn.Sequential(
-            nn.Conv1d(in_channels, 1, kernel_size=1),
+            nn.Conv1d(in_channels, in_channels // 2, kernel_size=1),
+            nn.SiLU(),
+            nn.Conv1d(in_channels // 2, 1, kernel_size=1),
             nn.Softmax(dim=-1)
         )
 
     def forward(self, x):
-        # x shape: (B, C, L)
-        weights = self.attn(x) # (B, 1, L)
-        return torch.sum(x * weights, dim=-1) # (B, C) weighted sum
-    
+        # x shape: (Batch, Channels, Length)
+        weights = self.attn(x)                 # Shape: (Batch, 1, Length)
+        pooled = torch.sum(x * weights, dim=-1) # Weighted spatial sum -> (Batch, Channels)
+        return pooled
+
+
+# =====================================================================
+# 2. DILATED LEGNET BLOCK
+# =====================================================================
+
 class LegNetBlock(nn.Module):
-    """Inverted residual block with expanding depthwise 1D conv + SE."""
-    def __init__(self, in_channels, out_channels, expand_factor=2, kernel_size=7):
+    """
+    Inverted residual block supporting Dilated Depthwise Convolutions.
+    Dilation expands receptive field exponentially without increasing parameter counts.
+    """
+    def __init__(self, in_channels, out_channels, expand_factor=2, kernel_size=7, dilation=1):
         super().__init__()
         self.use_res_connect = (in_channels == out_channels)
         hidden_dim = in_channels * expand_factor
+
+        # Maintain exact spatial length across dilations
+        padding = (kernel_size // 2) * dilation
 
         layers = []
         # Expansion phase
@@ -52,11 +69,11 @@ class LegNetBlock(nn.Module):
                 nn.SiLU()
             ])
 
-        # Depthwise Conv
+        # Depthwise Conv with Dilation
         layers.extend([
             nn.Conv1d(
                 hidden_dim, hidden_dim, kernel_size=kernel_size,
-                padding=kernel_size // 2, groups=hidden_dim, bias=False
+                padding=padding, dilation=dilation, groups=hidden_dim, bias=False
             ),
             nn.BatchNorm1d(hidden_dim),
             nn.SiLU(),
@@ -74,71 +91,74 @@ class LegNetBlock(nn.Module):
         return self.block(x)
 
 
+# =====================================================================
+# 3. ENCODER WITH DILATED RECEPTIVE FIELD
+# =====================================================================
+
 class LegNetEncoder(nn.Module):
-    """Single-sequence feature extractor (Weights are shared in Siamese setup)."""
+    """
+    Single-sequence feature extractor with expanding dilation rates (1, 2, 4, 8)
+    to cover large sequence windows (500bp to 1000bp+).
+    """
     def __init__(self, in_channels=4, stem_channels=64, block_channels=[64, 128, 256]):
         super().__init__()
         
-        # Initial stem convolution (1-hot sequence input)
+        # Initial stem convolution
         self.stem = nn.Sequential(
             nn.Conv1d(in_channels, stem_channels, kernel_size=7, padding=3, bias=False),
             nn.BatchNorm1d(stem_channels),
             nn.SiLU()
         )
 
-        # Sequence of residual blocks
+        # Progressively increase dilation rate in deeper layers
+        dilations = [1, 2, 4]
+        
         layers = []
         curr_channels = stem_channels
-        for out_ch in block_channels:
-            layers.append(LegNetBlock(curr_channels, out_ch, expand_factor=2, kernel_size=7))
+        for out_ch, dil in zip(block_channels, dilations):
+            layers.append(
+                LegNetBlock(curr_channels, out_ch, expand_factor=2, kernel_size=7, dilation=dil)
+            )
             curr_channels = out_ch
             
         self.blocks = nn.Sequential(*layers)
         
-        # Pooling to produce fixed-length vector per anchor
-        #self.global_pool = nn.AdaptiveAvgPool1d(1)
-        self.global_pool = AttentionPooling1d(curr_channels)
-        
+        # Spatial Attention pooling replaces flat average pooling
+        self.global_pool = AttentionPooling1d(block_channels[-1])
+
     def forward(self, x):
-        # Input shape: (Batch, 4, 200)
+        # Input shape: (Batch, 4, L)
         x = self.stem(x)
         x = self.blocks(x)
-        x = self.global_pool(x).squeeze(-1) # Output shape: (Batch, 256)
+        x = self.global_pool(x) # Output shape: (Batch, 256)
         return x
 
 
 # =====================================================================
-# 2. PAIRED SIAMESE LEGNET (Dual Input -> 4 Targets)
+# 4. PAIRED SIAMESE LEGNET
 # =====================================================================
 
 class PairedLegNet(nn.Module):
-    """
-    Siamese LegNet for predicting Hi-C loop intensity across 4 conditions.
-    Enforces symmetric fusion between left and right anchor sequence representations.
-    """
     def __init__(
         self, 
         in_channels=4, 
         block_channels=[64, 128, 256], 
         num_targets=4,
-        fusion_type="symmetric" # 'symmetric' or 'concat'
+        fusion_type="symmetric"
     ):
         super().__init__()
         self.fusion_type = fusion_type
         
-        # Shared single-sequence feature extractor
+        # Shared encoder instance
         self.encoder = LegNetEncoder(in_channels=in_channels, block_channels=block_channels)
-        
         feature_dim = block_channels[-1]
 
-        # Calculate dimension after fusion
         if fusion_type == "symmetric":
-            # Using |A - B| and (A + B) or (A * B) ensures symmetry: f(A, B) == f(B, A)
-            fusion_dim = feature_dim * 3 # [Element-wise Sum, Difference, Product]
+            fusion_dim = feature_dim * 3 # [Sum, Abs Difference, Product]
         else:
-            fusion_dim = feature_dim * 2 # Direct concatenation [A, B]
+            fusion_dim = feature_dim * 2
 
-        # Multi-task regression head
+        # Regression MLP head
         self.head = nn.Sequential(
             nn.Linear(fusion_dim, 256),
             nn.BatchNorm1d(256),
@@ -147,19 +167,14 @@ class PairedLegNet(nn.Module):
             nn.Linear(256, 128),
             nn.SiLU(),
             nn.Dropout(0.2),
-            nn.Linear(128, num_targets) # Output shape: (Batch, 4)
+            nn.Linear(128, num_targets)
         )
 
     def forward(self, left_seq, right_seq):
-        """
-        left_seq:  (Batch, 4, 200) - 1-hot encoded DNA sequence for left anchor
-        right_seq: (Batch, 4, 200) - 1-hot encoded DNA sequence for right anchor
-        """
-        # Pass both sequences through the exact same shared encoder
+        # Share weights between left and right inputs
         feat_left = self.encoder(left_seq)   # (Batch, 256)
         feat_right = self.encoder(right_seq) # (Batch, 256)
 
-        # Fuse anchor representations
         if self.fusion_type == "symmetric":
             sum_feat = feat_left + feat_right
             diff_feat = torch.abs(feat_left - feat_right)
@@ -168,6 +183,4 @@ class PairedLegNet(nn.Module):
         else:
             fused = torch.cat([feat_left, feat_right], dim=1)
 
-        # Output predictions for 4 target conditions
-        out = self.head(fused)
-        return out
+        return self.head(fused)
