@@ -2,8 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
 # =====================================================================
-# 1. ATTENTION POOLING & SQUEEZE-EXCITE
+# 1. ATTENTION POOLING, ADAPTIVE POOLING & SQUEEZE-EXCITE
 # =====================================================================
 
 class SqueezeExcite(nn.Module):
@@ -15,7 +16,7 @@ class SqueezeExcite(nn.Module):
         self.fc2 = nn.Linear(reduced, channels)
 
     def forward(self, x):
-        se = x.mean(dim=-1) # Global average pooling
+        se = x.mean(dim=-1)  # Global average pooling across sequence length
         se = F.silu(self.fc1(se))
         se = torch.sigmoid(self.fc2(se)).unsqueeze(-1)
         return x * se
@@ -30,16 +31,38 @@ class AttentionPooling1d(nn.Module):
     def __init__(self, in_channels):
         super().__init__()
         self.attn = nn.Sequential(
-            nn.Conv1d(in_channels, in_channels // 2, kernel_size=1),
+            nn.Conv1d(in_channels, max(1, in_channels // 2), kernel_size=1),
             nn.SiLU(),
-            nn.Conv1d(in_channels // 2, 1, kernel_size=1),
+            nn.Conv1d(max(1, in_channels // 2), 1, kernel_size=1),
             nn.Softmax(dim=-1)
         )
 
-    def forward(self, x):
+    def forward(self, x, return_weights=False):
         # x shape: (Batch, Channels, Length)
-        weights = self.attn(x)                 # Shape: (Batch, 1, Length)
-        pooled = torch.sum(x * weights, dim=-1) # Weighted spatial sum -> (Batch, Channels)
+        weights = self.attn(x)                   # Shape: (Batch, 1, Length)
+        pooled = torch.sum(x * weights, dim=-1)  # Weighted spatial sum -> (Batch, Channels)
+        if return_weights:
+            return pooled, weights
+        return pooled
+
+
+class AdaptivePooling1d(nn.Module):
+    """Wrapper around PyTorch AdaptiveAvgPool1d / AdaptiveMaxPool1d matching AttentionPooling1d API."""
+    def __init__(self, mode="avg"):
+        super().__init__()
+        if mode == "avg":
+            self.pool = nn.AdaptiveAvgPool1d(1)
+        elif mode == "max":
+            self.pool = nn.AdaptiveMaxPool1d(1)
+        else:
+            raise ValueError(f"Unsupported adaptive pool mode: {mode}")
+
+    def forward(self, x, return_weights=False):
+        pooled = self.pool(x).squeeze(-1)  # (Batch, Channels)
+        if return_weights:
+            # Uniform placeholder weights for API compatibility
+            weights = torch.full((x.size(0), 1, x.size(-1)), 1.0 / x.size(-1), device=x.device)
+            return pooled, weights
         return pooled
 
 
@@ -61,7 +84,6 @@ class LegNetBlock(nn.Module):
         padding = (kernel_size // 2) * dilation
 
         layers = []
-        # Expansion phase
         if expand_factor != 1:
             layers.extend([
                 nn.Conv1d(in_channels, hidden_dim, kernel_size=1, bias=False),
@@ -69,7 +91,6 @@ class LegNetBlock(nn.Module):
                 nn.SiLU()
             ])
 
-        # Depthwise Conv with Dilation
         layers.extend([
             nn.Conv1d(
                 hidden_dim, hidden_dim, kernel_size=kernel_size,
@@ -78,7 +99,6 @@ class LegNetBlock(nn.Module):
             nn.BatchNorm1d(hidden_dim),
             nn.SiLU(),
             SqueezeExcite(hidden_dim),
-            # Pointwise linear projection
             nn.Conv1d(hidden_dim, out_channels, kernel_size=1, bias=False),
             nn.BatchNorm1d(out_channels)
         ])
@@ -92,180 +112,219 @@ class LegNetBlock(nn.Module):
 
 
 # =====================================================================
-# 3. ENCODER WITH DILATED RECEPTIVE FIELD
+# 3. PARAMETERIZED ENCODER
 # =====================================================================
 
 class LegNetEncoder(nn.Module):
     """
-    Single-sequence feature extractor with expanding dilation rates (1, 2, 4, 8)
-    to cover large sequence windows (500bp to 1000bp+).
+    Single-sequence feature extractor with configurable dilation rates and pooling.
     """
-    def __init__(self, in_channels=4, stem_channels=64, block_channels=[64, 128, 256]):
+    def __init__(
+        self,
+        in_channels=4,
+        stem_channels=64,
+        block_channels=[64, 128, 256],
+        kernel_size=7,
+        use_dilation=True,
+        pool_type="attn"
+    ):
         super().__init__()
-        
-        # Initial stem convolution
+
         self.stem = nn.Sequential(
-            nn.Conv1d(in_channels, stem_channels, kernel_size=7, padding=3, bias=False),
+            nn.Conv1d(in_channels, stem_channels, kernel_size=kernel_size, padding=kernel_size // 2, bias=False),
             nn.BatchNorm1d(stem_channels),
             nn.SiLU()
         )
 
-        # Progressively increase dilation rate in deeper layers
-        dilations = [1, 2, 4]
-        
+        # Dynamically match dilation schedule to number of blocks
+        if use_dilation:
+            dilations = [2 ** i for i in range(len(block_channels))]  # e.g., [1, 2, 4]
+        else:
+            dilations = [1 for _ in block_channels]
+
         layers = []
         curr_channels = stem_channels
         for out_ch, dil in zip(block_channels, dilations):
             layers.append(
-                LegNetBlock(curr_channels, out_ch, expand_factor=2, kernel_size=7, dilation=dil)
+                LegNetBlock(curr_channels, out_ch, expand_factor=2, kernel_size=kernel_size, dilation=dil)
             )
             curr_channels = out_ch
-            
-        self.blocks = nn.Sequential(*layers)
-        
-        # Spatial Attention pooling replaces flat average pooling
-        self.global_pool = AttentionPooling1d(block_channels[-1])
 
-    def forward(self, x):
-        # Input shape: (Batch, 4, L)
+        self.blocks = nn.Sequential(*layers)
+
+        if pool_type == "attn":
+            self.global_pool = AttentionPooling1d(block_channels[-1])
+        elif pool_type in ("avg", "max"):
+            self.global_pool = AdaptivePooling1d(mode=pool_type)
+        else:
+            raise ValueError(f"Unknown pool_type '{pool_type}'. Choose from 'attn', 'avg', 'max'.")
+
+    def forward(self, x, return_weights=False):
         x = self.stem(x)
         x = self.blocks(x)
-        x = self.global_pool(x) # Output shape: (Batch, 256)
-        return x
+        return self.global_pool(x, return_weights=return_weights)
 
 
 # =====================================================================
-# 4. PAIRED SIAMESE LEGNET
+# 4. SHARED REGRESSION HEAD BUILDER
+# =====================================================================
+
+def _build_mlp_head(fusion_dim, num_targets=4, dropout=0.3):
+    return nn.Sequential(
+        nn.Linear(fusion_dim, 256),
+        nn.BatchNorm1d(256),
+        nn.SiLU(),
+        nn.Dropout(dropout),
+        nn.Linear(256, 128),
+        nn.SiLU(),
+        nn.Dropout(max(0.0, dropout - 0.1)),
+        nn.Linear(128, num_targets)
+    )
+
+
+def _fuse_anchor_features(feat_left, feat_right, fusion_type="symmetric"):
+    if fusion_type == "symmetric":
+        sum_feat = feat_left + feat_right
+        diff_feat = torch.abs(feat_left - feat_right)
+        prod_feat = feat_left * feat_right
+        return torch.cat([sum_feat, diff_feat, prod_feat], dim=1)
+    elif fusion_type == "concat":
+        return torch.cat([feat_left, feat_right], dim=1)
+    else:
+        raise ValueError(f"Unknown fusion_type: {fusion_type}")
+
+
+# =====================================================================
+# 5. PAIRED SIAMESE LEGNET VARIANTS
 # =====================================================================
 
 class PairedLegNet(nn.Module):
+    """Sequence-only Siamese LegNet."""
     def __init__(
-        self, 
-        in_channels=4, 
-        block_channels=[64, 128, 256], 
+        self,
+        in_channels=4,
+        block_channels=[64, 128, 256],
         num_targets=4,
-        fusion_type="symmetric"
+        fusion_type="symmetric",
+        pool_type="attn",
+        use_dilation=True,
+        dropout=0.3
     ):
         super().__init__()
         self.fusion_type = fusion_type
-        
-        # Shared encoder instance
-        self.encoder = LegNetEncoder(in_channels=in_channels, block_channels=block_channels)
-        feature_dim = block_channels[-1]
-
-        if fusion_type == "symmetric":
-            fusion_dim = feature_dim * 3 # [Sum, Abs Difference, Product]
-        else:
-            fusion_dim = feature_dim * 2
-
-        # Regression MLP head
-        self.head = nn.Sequential(
-            nn.Linear(fusion_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.SiLU(),
-            nn.Dropout(0.3),
-            nn.Linear(256, 128),
-            nn.SiLU(),
-            nn.Dropout(0.2),
-            nn.Linear(128, num_targets)
+        self.encoder = LegNetEncoder(
+            in_channels=in_channels,
+            block_channels=block_channels,
+            use_dilation=use_dilation,
+            pool_type=pool_type
         )
+        feature_dim = block_channels[-1]
+        fusion_dim = feature_dim * 3 if fusion_type == "symmetric" else feature_dim * 2
+        self.head = _build_mlp_head(fusion_dim, num_targets=num_targets, dropout=dropout)
 
-    def forward(self, left_seq, right_seq):
-        # Share weights between left and right inputs
-        feat_left = self.encoder(left_seq)   # (Batch, 256)
-        feat_right = self.encoder(right_seq) # (Batch, 256)
-
-        if self.fusion_type == "symmetric":
-            sum_feat = feat_left + feat_right
-            diff_feat = torch.abs(feat_left - feat_right)
-            prod_feat = feat_left * feat_right
-            fused = torch.cat([sum_feat, diff_feat, prod_feat], dim=1)
+    def forward(self, left_seq, right_seq, return_weights=False):
+        if return_weights:
+            feat_left, w_left = self.encoder(left_seq, return_weights=True)
+            feat_right, w_right = self.encoder(right_seq, return_weights=True)
         else:
-            fused = torch.cat([feat_left, feat_right], dim=1)
+            feat_left = self.encoder(left_seq)
+            feat_right = self.encoder(right_seq)
 
-        return self.head(fused)
+        fused = _fuse_anchor_features(feat_left, feat_right, self.fusion_type)
+        out = self.head(fused)
 
-# Modified Head in PairedLegNet:
+        if return_weights:
+            return out, (w_left, w_right)
+        return out
+
+
 class PairedLegNetWithGC(nn.Module):
-    def __init__(self, in_channels=4, block_channels=[64, 128, 256], num_targets=4):
+    """Siamese LegNet + explicit Left/Right GC content."""
+    def __init__(
+        self,
+        in_channels=4,
+        block_channels=[64, 128, 256],
+        num_targets=4,
+        fusion_type="symmetric",
+        pool_type="attn",
+        use_dilation=True,
+        dropout=0.3
+    ):
         super().__init__()
-        self.encoder = LegNetEncoder(in_channels=in_channels, block_channels=block_channels)
-        feature_dim = block_channels[-1]
-        
-        # 3 * feature_dim from symmetric fusion + 2 channels for left/right GC content
-        fusion_dim = (feature_dim * 3) + 2
-
-        self.head = nn.Sequential(
-            nn.Linear(fusion_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.SiLU(),
-            nn.Dropout(0.3),
-            nn.Linear(256, 128),
-            nn.SiLU(),
-            nn.Dropout(0.2),
-            nn.Linear(128, num_targets)
+        self.fusion_type = fusion_type
+        self.encoder = LegNetEncoder(
+            in_channels=in_channels,
+            block_channels=block_channels,
+            use_dilation=use_dilation,
+            pool_type=pool_type
         )
-
-    def forward(self, left_seq, right_seq):
-        # Sum along channel indices 1 and 2 (C and G) and divide by sequence length
-        # Shape of left_gc & right_gc becomes (Batch, 1) [2D tensor]
-        left_gc = left_seq[:, [1, 2], :].sum(dim=(1, 2)) / left_seq.shape[-1]   # (Batch,)
-        right_gc = right_seq[:, [1, 2], :].sum(dim=(1, 2)) / right_seq.shape[-1] # (Batch,)
-        
-        # Unsqueeze to make shapes (Batch, 1) and concatenate to (Batch, 2)
-        left_gc = left_gc.unsqueeze(1)
-        right_gc = right_gc.unsqueeze(1)
-        gc_features = torch.cat([left_gc, right_gc], dim=1) # (Batch, 2)
-
-        # Encode left and right sequences -> (Batch, 256)
-        feat_left = self.encoder(left_seq)
-        feat_right = self.encoder(right_seq)
-
-        # Symmetric fusion -> each is (Batch, 256)
-        sum_feat = feat_left + feat_right
-        diff_feat = torch.abs(feat_left - feat_right)
-        prod_feat = feat_left * feat_right
-        
-        # All tensors are now 2D: (Batch, 256*3 + 2) -> (Batch, 770)
-        fused = torch.cat([sum_feat, diff_feat, prod_feat, gc_features], dim=1)
-
-        return self.head(fused)
-
-class PairedLegNetWithContext(nn.Module):
-    def __init__(self, in_channels=4, block_channels=[64, 128, 256], num_targets=4):
-        super().__init__()
-        self.encoder = LegNetEncoder(in_channels=in_channels, block_channels=block_channels)
         feature_dim = block_channels[-1]
-        
-        # 3 * feature_dim (fusion) + 2 (GC content) + 1 (log distance)
-        fusion_dim = (feature_dim * 3) + 2 + 1
+        base_fusion_dim = feature_dim * 3 if fusion_type == "symmetric" else feature_dim * 2
+        fusion_dim = base_fusion_dim + 2  # +2 for left_gc and right_gc
 
-        self.head = nn.Sequential(
-            nn.Linear(fusion_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.SiLU(),
-            nn.Dropout(0.3),
-            nn.Linear(256, 128),
-            nn.SiLU(),
-            nn.Dropout(0.2),
-            nn.Linear(128, num_targets)
-        )
+        self.head = _build_mlp_head(fusion_dim, num_targets=num_targets, dropout=dropout)
 
-    def forward(self, left_seq, right_seq, log_distance):
-        # 1. Sequence GC features
+    def forward(self, left_seq, right_seq, return_weights=False):
         left_gc = (left_seq[:, [1, 2], :].sum(dim=(1, 2)) / left_seq.shape[-1]).unsqueeze(1)
         right_gc = (right_seq[:, [1, 2], :].sum(dim=(1, 2)) / right_seq.shape[-1]).unsqueeze(1)
-        
-        # 2. Sequence representations
-        feat_left = self.encoder(left_seq)
-        feat_right = self.encoder(right_seq)
 
-        # 3. Symmetric fusion
-        sum_feat = feat_left + feat_right
-        diff_feat = torch.abs(feat_left - feat_right)
-        prod_feat = feat_left * feat_right
-        
-        # Concatenate sequence features + GC content + Log Distance
-        fused = torch.cat([sum_feat, diff_feat, prod_feat, left_gc, right_gc, log_distance], dim=1)
+        if return_weights:
+            feat_left, w_left = self.encoder(left_seq, return_weights=True)
+            feat_right, w_right = self.encoder(right_seq, return_weights=True)
+        else:
+            feat_left = self.encoder(left_seq)
+            feat_right = self.encoder(right_seq)
 
-        return self.head(fused)
+        base_fused = _fuse_anchor_features(feat_left, feat_right, self.fusion_type)
+        fused = torch.cat([base_fused, left_gc, right_gc], dim=1)
+        out = self.head(fused)
+
+        if return_weights:
+            return out, (w_left, w_right)
+        return out
+
+
+class PairedLegNetWithContext(nn.Module):
+    """Siamese LegNet + explicit GC content + log10 genomic distance."""
+    def __init__(
+        self,
+        in_channels=4,
+        block_channels=[64, 128, 256],
+        num_targets=4,
+        fusion_type="symmetric",
+        pool_type="attn",
+        use_dilation=True,
+        dropout=0.3
+    ):
+        super().__init__()
+        self.fusion_type = fusion_type
+        self.encoder = LegNetEncoder(
+            in_channels=in_channels,
+            block_channels=block_channels,
+            use_dilation=use_dilation,
+            pool_type=pool_type
+        )
+        feature_dim = block_channels[-1]
+        base_fusion_dim = feature_dim * 3 if fusion_type == "symmetric" else feature_dim * 2
+        fusion_dim = base_fusion_dim + 2 + 1  # +2 GC content, +1 log_distance
+
+        self.head = _build_mlp_head(fusion_dim, num_targets=num_targets, dropout=dropout)
+
+    def forward(self, left_seq, right_seq, log_distance, return_weights=False):
+        left_gc = (left_seq[:, [1, 2], :].sum(dim=(1, 2)) / left_seq.shape[-1]).unsqueeze(1)
+        right_gc = (right_seq[:, [1, 2], :].sum(dim=(1, 2)) / right_seq.shape[-1]).unsqueeze(1)
+
+        if return_weights:
+            feat_left, w_left = self.encoder(left_seq, return_weights=True)
+            feat_right, w_right = self.encoder(right_seq, return_weights=True)
+        else:
+            feat_left = self.encoder(left_seq)
+            feat_right = self.encoder(right_seq)
+
+        base_fused = _fuse_anchor_features(feat_left, feat_right, self.fusion_type)
+        fused = torch.cat([base_fused, left_gc, right_gc, log_distance], dim=1)
+        out = self.head(fused)
+
+        if return_weights:
+            return out, (w_left, w_right)
+        return out

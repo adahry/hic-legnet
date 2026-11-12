@@ -1,5 +1,8 @@
 import os
+import json
 import time
+import argparse
+import inspect
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
@@ -10,17 +13,15 @@ import pandas as pd
 from model import PairedLegNet, PairedLegNetWithGC, PairedLegNetWithContext
 from data_loader import get_scaled_hic_dataloaders
 
+
 # =====================================================================
 # 1. METRICS CALCULATOR (PEARSON R & MSE)
 # =====================================================================
 
 def compute_metrics(predictions, targets, target_names=None):
     """
-    Computes overall and per-target Mean Squared Error (MSE) 
+    Computes overall and per-target Mean Squared Error (MSE)
     and Pearson Correlation Coefficients (R).
-    
-    predictions: (N, 4) numpy array
-    targets:     (N, 4) numpy array
     """
     if target_names is None:
         target_names = ["NT", "minusATP", "minusRad", "minusATPRAD"]
@@ -33,8 +34,7 @@ def compute_metrics(predictions, targets, target_names=None):
     for i in range(num_targets):
         pred_i = predictions[:, i]
         true_i = targets[:, i]
-        
-        # Guard against zero-variance edge cases
+
         if np.std(pred_i) == 0 or np.std(true_i) == 0:
             r = 0.0
         else:
@@ -61,13 +61,9 @@ def compute_metrics(predictions, targets, target_names=None):
 
 class EarlyStopping:
     """
-    Stops training if validation loss (or Pearson R) does not improve 
-    after a specified patience period. Saves the best model checkpoint.
+    Stops training if validation score does not improve after patience epochs.
     """
     def __init__(self, patience=10, delta=1e-4, mode="max", save_path="best_model.pt"):
-        """
-        mode: 'max' for Pearson R, 'min' for MSE/Loss.
-        """
         self.patience = patience
         self.delta = delta
         self.mode = mode
@@ -98,36 +94,61 @@ class EarlyStopping:
 
 
 # =====================================================================
-# 3. TRAIN & EVALUATE FUNCTIONS
+# 3. MODEL BUILDER & FORWARD ROUTER
 # =====================================================================
 
-def train_one_epoch(model, dataloader, criterion, optimizer, device):
+def build_model(args, device):
+    """
+    Dynamically instantiates the requested model variant and passes optional
+    architectural flags (pool_type, use_dilation, use_distance) if supported
+    by the class constructor.
+    """
+    model_registry = {
+        "base": PairedLegNet,
+        "gc": PairedLegNetWithGC,
+        "context": PairedLegNetWithContext,
+    }
+    model_cls = model_registry[args.model]
+
+    # Base arguments shared across models
+    candidate_kwargs = {
+        "in_channels": 4,
+        "block_channels": args.channels,
+        "num_targets": 4,
+        "dropout": args.dropout,
+        "pool_type": args.pool,           # 'attn' or 'avg'
+        "use_dilation": args.dilated,     # True or False
+        "use_distance": not args.no_dist, # True or False
+    }
+
+    # Filter kwargs to only those accepted by model_cls.__init__
+    sig = inspect.signature(model_cls.__init__)
+    valid_kwargs = {
+        k: v for k, v in candidate_kwargs.items()
+        if k in sig.parameters
+    }
+
+    model = model_cls(**valid_kwargs).to(device)
+    print(f"Instantiated {model_cls.__name__} with args: {valid_kwargs}")
+    return model
+
+
+def forward_batch(model, left_seq, right_seq, log_dist, use_distance=True):
+    sig = inspect.signature(model.forward)
+    if "log_distance" in sig.parameters:
+        dist_input = log_dist if use_distance else torch.zeros_like(log_dist)
+        return model(left_seq, right_seq, dist_input)
+    else:
+        return model(left_seq, right_seq)
+
+
+# =====================================================================
+# 4. TRAIN & EVALUATE FUNCTIONS
+# =====================================================================
+
+def train_one_epoch(model, dataloader, criterion, optimizer, device, use_distance=True):
     model.train()
     running_loss = 0.0
-
-    # In train_one_epoch:
-    for left_seq, right_seq, log_dist, targets in dataloader:
-        left_seq, right_seq = left_seq.to(device), right_seq.to(device)
-        log_dist, targets = log_dist.to(device), targets.to(device)
-
-        optimizer.zero_grad()
-        predictions = model(left_seq, right_seq, log_dist)
-        loss = criterion(predictions, targets)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
-        running_loss += loss.item() * left_seq.size(0)
-
-    epoch_loss = running_loss / len(dataloader.dataset)
-    return epoch_loss
-
-
-@torch.no_grad()
-def evaluate(model, dataloader, criterion, device, target_names):
-    model.eval()
-    running_loss = 0.0
-    all_preds = []
-    all_targets = []
 
     for left_seq, right_seq, log_dist, targets in dataloader:
         left_seq = left_seq.to(device)
@@ -135,23 +156,19 @@ def evaluate(model, dataloader, criterion, device, target_names):
         log_dist = log_dist.to(device)
         targets = targets.to(device)
 
-        predictions = model(left_seq, right_seq, log_dist)
+        optimizer.zero_grad()
+        predictions = forward_batch(model, left_seq, right_seq, log_dist, use_distance=use_distance)
         loss = criterion(predictions, targets)
-
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
         running_loss += loss.item() * left_seq.size(0)
-        all_preds.append(predictions.cpu().numpy())
-        all_targets.append(targets.cpu().numpy())
 
-    total_loss = running_loss / len(dataloader.dataset)
-    all_preds = np.concatenate(all_preds, axis=0)
-    all_targets = np.concatenate(all_targets, axis=0)
+    return running_loss / len(dataloader.dataset)
 
-    metrics = compute_metrics(all_preds, all_targets, target_names)
-    metrics["val_loss"] = total_loss
-    return metrics, all_preds, all_targets
 
 @torch.no_grad()
-def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names):
+def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names, use_distance=True, return_preds=False):
     model.eval()
     running_loss = 0.0
     all_preds_scaled = []
@@ -163,7 +180,7 @@ def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names):
         log_dist = log_dist.to(device)
         targets = targets.to(device)
 
-        predictions = model(left_seq, right_seq, log_dist)
+        predictions = forward_batch(model, left_seq, right_seq, log_dist, use_distance=use_distance)
         loss = criterion(predictions, targets)
 
         running_loss += loss.item() * left_seq.size(0)
@@ -171,132 +188,208 @@ def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names):
         all_targets_scaled.append(targets.cpu().numpy())
 
     total_loss = running_loss / len(dataloader.dataset)
-    
-    # 1. Concatenate scaled predictions
+
     preds_scaled = np.concatenate(all_preds_scaled, axis=0)
     targets_scaled = np.concatenate(all_targets_scaled, axis=0)
 
-    # 2. Inverse-transform back to raw scale for true evaluation metrics
+    # Inverse-transform back to raw scale for true evaluation metrics
     preds_raw = scaler.inverse_transform(preds_scaled)
     targets_raw = scaler.inverse_transform(targets_scaled)
 
-    # 3. Compute Pearson R on raw scale (or scaled scale—Pearson is scale-invariant!)
     metrics = compute_metrics(preds_raw, targets_raw, target_names)
-    metrics["val_loss"] = total_loss # Loss in Z-score normalized space
-    
+    metrics["loss_scaled"] = total_loss
+
+    if return_preds:
+        return metrics, preds_raw, targets_raw
     return metrics
 
+
 # =====================================================================
-# 4. MAIN TRAINING EXECUTION
+# 5. CLI ARGUMENT PARSER & MAIN EXECUTION
 # =====================================================================
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Parameterized Siamese LegNet Training Pipeline")
+
+    # Data & Path Arguments
+    parser.add_argument("--base_dir", type=str, default="/home/ada_h/hic_mesc_project",
+                        help="Root project directory")
+    parser.add_argument("--window", type=str, default="200bp", choices=["200bp", "500bp", "1000bp"],
+                        help="Sequence window size folder")
+    parser.add_argument("--subset", type=str, default="full",
+                        help="Dataset subset tag: 'full' or e.g. '100kb_200kb'")
+    parser.add_argument("--run_name", type=str, default=None,
+                        help="Optional custom name for checkpoint directory")
+
+    # Model Architecture Arguments
+    parser.add_argument("--model", type=str, default="context", choices=["base", "gc", "context"],
+                        help="Model class: 'base' (seq-only), 'gc' (seq+GC), 'context' (seq+distance)")
+    parser.add_argument("--channels", type=int, nargs="+", default=[64, 128, 256],
+                        help="Channel progression across LegNet blocks")
+    parser.add_argument("--pool", type=str, default="attn", choices=["attn", "avg"],
+                        help="Pooling mechanism ('attn' or 'avg')")
+    parser.add_argument("--dilated", action="store_true",
+                        help="Enable dilated convolutions if supported by model")
+    parser.add_argument("--no_dist", action="store_true",
+                        help="Disable/zero distance input even when using 'context' model")
+    parser.add_argument("--dropout", type=float, default=0.2,
+                        help="Dropout probability (increase to 0.3 for smaller distance subsets)")
+    parser.add_argument("--loss", type=str, default="mse", choices=["mse", "huber"],
+                        help="Loss function: 'mse' (MSELoss) or 'huber' (SmoothL1Loss)")
+    parser.add_argument("--huber_beta", type=float, default=1.0,
+                        help="Beta threshold for SmoothL1Loss (in Z-score units)")
+    # Training Hyperparameters
+    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight_decay", type=float, default=1e-2)
+    parser.add_argument("--patience", type=int, default=12)
+    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--no_rc_aug", action="store_true",
+                        help="Disable reverse-complement augmentation during training")
+    parser.add_argument("--seed", type=int, default=42)
+
+    return parser.parse_args()
+
 
 def main():
-    # Pipeline configurations
-    MAPPING_CSV = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_mapping.csv"
-    MAPPING_CSV_LONG = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_mapping_long.csv"
-    FASTA_FILE  = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_sequences.fasta"
-    CHECKPOINT_DIR = "/home/ada_h/hic_mesc_project/model_results/checkpoints_200bp_new_gc_adjusted_target_scaled_distance"
-    os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+    args = parse_args()
 
-    BEST_MODEL_PATH = os.path.join(CHECKPOINT_DIR, "best_paired_legnet.pt")
-    TARGET_NAMES = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+    # Set random seeds for reproducibility
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
 
-    # Hyperparameters
-    BATCH_SIZE = 64
-    EPOCHS = 60
-    LEARNING_RATE = 1e-3
-    WEIGHT_DECAY = 1e-2
-    PATIENCE = 12
-    NUM_WORKERS = 4
+    # Resolve dataset paths dynamically based on --window and --subset
+    data_dir = os.path.join(args.base_dir, f"HiC_LegNet_preprocessing_{args.window}")
+    if args.subset == "full":
+        mapping_csv = os.path.join(data_dir, "hic_anchor_mapping.csv")
+        mapping_long_csv = os.path.join(data_dir, "hic_anchor_mapping_long.csv")
+    else:
+        mapping_csv = os.path.join(data_dir, f"hic_anchor_mapping_{args.subset}.csv")
+        mapping_long_csv = os.path.join(data_dir, f"hic_anchor_mapping_long_{args.subset}.csv")
 
-    # Setup hardware device
+    fasta_file = os.path.join(data_dir, "hic_anchor_sequences.fasta")
+
+    # Auto-generate descriptive run name if not explicitly provided
+    if args.run_name is None:
+        dist_tag = "nodist" if (args.model != "context" or args.no_dist) else "withdist"
+        dil_tag = "_dil" if args.dilated else ""
+        loss_tag = f"_{args.loss}" if args.loss != "mse" else ""
+        args.run_name = f"checkpoints_{args.window}_{args.subset}_{args.model}_{args.pool}{dil_tag}_{dist_tag}{loss_tag}"
+    checkpoint_dir = os.path.join(args.base_dir, "model_results", args.run_name)
+    os.makedirs(checkpoint_dir, exist_ok=True)
+
+    # Save exact run configuration for reproducibility
+    with open(os.path.join(checkpoint_dir, "run_config.json"), "w") as f:
+        json.dump(vars(args), f, indent=4)
+
+    best_model_path = os.path.join(checkpoint_dir, "best_paired_legnet.pt")
+    target_names = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+    use_distance = (args.model == "context") and (not args.no_dist)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using compute device: {device}")
+    print(f"Dataset CSV:          {mapping_csv}")
+    print(f"Checkpoint Dir:       {checkpoint_dir}")
+    print(f"Use Distance Input:   {use_distance}\n")
 
     # 1. Prepare DataLoaders
     train_loader, val_loader, test_loader, scaler = get_scaled_hic_dataloaders(
-        mapping_csv=MAPPING_CSV,
-        mapping_long_csv=MAPPING_CSV_LONG,
-        fasta_file=FASTA_FILE,
-        batch_size=BATCH_SIZE,
-        num_workers=NUM_WORKERS,
-        augment_train_rc=True
+        mapping_csv=mapping_csv,
+        mapping_long_csv=mapping_long_csv,
+        fasta_file=fasta_file,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        augment_train_rc=not args.no_rc_aug
     )
 
     # 2. Instantiate Model
-    model = PairedLegNetWithContext(
-        in_channels=4, 
-        block_channels=[64, 128, 256], 
-        num_targets=4
-    ).to(device)
+    model = build_model(args, device)
 
     # 3. Loss, Optimizer, Scheduler & Early Stopping
-    criterion = nn.MSELoss()
-    optimizer = AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
-    scheduler = CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
+    if args.loss == "huber":
+        criterion = nn.SmoothL1Loss(beta=args.huber_beta)
+    else:
+        criterion = nn.MSELoss()
     
-    # We track Pearson R on Validation for Early Stopping (mode='max')
-    early_stopping = EarlyStopping(patience=PATIENCE, mode="max", save_path=BEST_MODEL_PATH)
+    optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
+    early_stopping = EarlyStopping(patience=args.patience, mode="max", save_path=best_model_path)
 
     print("\n==================================================")
-    print("STARTING TRAINING LOOP")
+    print(f"STARTING TRAINING LOOP: {args.run_name}")
     print("==================================================")
 
-    for epoch in range(1, EPOCHS + 1):
+    history = []
+
+    for epoch in range(1, args.epochs + 1):
         start_time = time.time()
 
-        train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
-        val_metrics = evaluate_scaled(model, val_loader, criterion, scaler, device, TARGET_NAMES)
-        
+        train_loss = train_one_epoch(
+            model, train_loader, criterion, optimizer, device, use_distance=use_distance
+        )
+        val_metrics = evaluate_scaled(
+            model, val_loader, criterion, scaler, device, target_names, use_distance=use_distance
+        )
+
         scheduler.step()
         elapsed = time.time() - start_time
-
         current_lr = optimizer.param_groups[0]["lr"]
 
         print(
-            f"Epoch {epoch:02d}/{EPOCHS:02d} [{elapsed:.1f}s] | "
+            f"Epoch {epoch:02d}/{args.epochs:02d} [{elapsed:.1f}s] | "
             f"Train MSE: {train_loss:.4f} | "
-            f"Val MSE: {val_metrics['val_loss']:.4f} | "
+            f"Val MSE (scaled): {val_metrics['loss_scaled']:.4f} | "
             f"Val Pearson R: {val_metrics['overall_pearson']:.4f} | "
             f"LR: {current_lr:.2e}"
         )
 
-        # Monitor individual targets
-        r_str = " | ".join([f"{name}: {val_metrics[f'pearson_{name}']:.3f}" for name in TARGET_NAMES])
+        r_str = " | ".join([f"{name}: {val_metrics[f'pearson_{name}']:.3f}" for name in target_names])
         print(f"   Per-Target Pearson R -> {r_str}")
 
-        # Check early stopping condition against overall validation Pearson R
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss_scaled": val_metrics["loss_scaled"],
+            "val_overall_pearson": val_metrics["overall_pearson"],
+            **{f"val_pearson_{n}": val_metrics[f"pearson_{n}"] for n in target_names}
+        })
+
         early_stopping(val_metrics["overall_pearson"], model)
         if early_stopping.early_stop:
             print("\nEarly stopping triggered. Training stopped.")
             break
 
+    # Save training curve history
+    pd.DataFrame(history).to_csv(os.path.join(checkpoint_dir, "training_history.csv"), index=False)
+
     # =====================================================================
-    # 5. FINAL TEST EVALUATION
+    # 6. FINAL TEST EVALUATION
     # =====================================================================
     print("\n==================================================")
     print("EVALUATING BEST MODEL ON HELD-OUT TEST SET")
     print("==================================================")
 
-    # Load top performing weights
-    model.load_state_dict(torch.load(BEST_MODEL_PATH))
-    test_metrics, test_preds, test_targets = evaluate(model, test_loader, criterion, device, TARGET_NAMES)
+    model.load_state_dict(torch.load(best_model_path, map_location=device))
+    test_metrics, test_preds, test_targets = evaluate_scaled(
+        model, test_loader, criterion, scaler, device, target_names,
+        use_distance=use_distance, return_preds=True
+    )
 
-    print(f"\nTest MSE (Overall):       {test_metrics['overall_mse']:.4f}")
-    print(f"Test Pearson R (Overall): {test_metrics['overall_pearson']:.4f}\n")
+    print(f"\nTest MSE (Overall, raw scale): {test_metrics['overall_mse']:.4f}")
+    print(f"Test Pearson R (Overall):      {test_metrics['overall_pearson']:.4f}\n")
 
     print("Detailed Test Breakdown:")
     results_summary = []
-    for name in TARGET_NAMES:
+    for name in target_names:
         mse_v = test_metrics[f"mse_{name}"]
         r_v = test_metrics[f"pearson_{name}"]
         print(f"  - Target '{name}': MSE = {mse_v:.4f} | Pearson R = {r_v:.4f}")
         results_summary.append({"Target": name, "MSE": mse_v, "Pearson_R": r_v})
 
-    # Save test results table
     res_df = pd.DataFrame(results_summary)
-    res_df.to_csv(os.path.join(CHECKPOINT_DIR, "test_metrics_summary.csv"), index=False)
-    print(f"\nSaved test metrics to {CHECKPOINT_DIR}/test_metrics_summary.csv")
+    res_df.to_csv(os.path.join(checkpoint_dir, "test_metrics_summary.csv"), index=False)
+    print(f"\nSaved test metrics to {checkpoint_dir}/test_metrics_summary.csv")
 
 
 if __name__ == "__main__":
