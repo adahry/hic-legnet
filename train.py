@@ -7,8 +7,8 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 import numpy as np
 import pandas as pd
 
-from model import PairedLegNet
-from data_loader import get_hic_dataloaders
+from model import PairedLegNet, PairedLegNetWithGC, PairedLegNetWithContext
+from data_loader import get_scaled_hic_dataloaders
 
 # =====================================================================
 # 1. METRICS CALCULATOR (PEARSON R & MSE)
@@ -105,19 +105,16 @@ def train_one_epoch(model, dataloader, criterion, optimizer, device):
     model.train()
     running_loss = 0.0
 
-    for left_seq, right_seq, targets in dataloader:
-        left_seq = left_seq.to(device)
-        right_seq = right_seq.to(device)
-        targets = targets.to(device)
+    # In train_one_epoch:
+    for left_seq, right_seq, log_dist, targets in dataloader:
+        left_seq, right_seq = left_seq.to(device), right_seq.to(device)
+        log_dist, targets = log_dist.to(device), targets.to(device)
 
         optimizer.zero_grad()
-        predictions = model(left_seq, right_seq)
+        predictions = model(left_seq, right_seq, log_dist)
         loss = criterion(predictions, targets)
         loss.backward()
-
-        # Gradient clipping for stable training
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-
         optimizer.step()
         running_loss += loss.item() * left_seq.size(0)
 
@@ -132,12 +129,13 @@ def evaluate(model, dataloader, criterion, device, target_names):
     all_preds = []
     all_targets = []
 
-    for left_seq, right_seq, targets in dataloader:
+    for left_seq, right_seq, log_dist, targets in dataloader:
         left_seq = left_seq.to(device)
         right_seq = right_seq.to(device)
+        log_dist = log_dist.to(device)
         targets = targets.to(device)
 
-        predictions = model(left_seq, right_seq)
+        predictions = model(left_seq, right_seq, log_dist)
         loss = criterion(predictions, targets)
 
         running_loss += loss.item() * left_seq.size(0)
@@ -152,6 +150,41 @@ def evaluate(model, dataloader, criterion, device, target_names):
     metrics["val_loss"] = total_loss
     return metrics, all_preds, all_targets
 
+@torch.no_grad()
+def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names):
+    model.eval()
+    running_loss = 0.0
+    all_preds_scaled = []
+    all_targets_scaled = []
+
+    for left_seq, right_seq, log_dist, targets in dataloader:
+        left_seq = left_seq.to(device)
+        right_seq = right_seq.to(device)
+        log_dist = log_dist.to(device)
+        targets = targets.to(device)
+
+        predictions = model(left_seq, right_seq, log_dist)
+        loss = criterion(predictions, targets)
+
+        running_loss += loss.item() * left_seq.size(0)
+        all_preds_scaled.append(predictions.cpu().numpy())
+        all_targets_scaled.append(targets.cpu().numpy())
+
+    total_loss = running_loss / len(dataloader.dataset)
+    
+    # 1. Concatenate scaled predictions
+    preds_scaled = np.concatenate(all_preds_scaled, axis=0)
+    targets_scaled = np.concatenate(all_targets_scaled, axis=0)
+
+    # 2. Inverse-transform back to raw scale for true evaluation metrics
+    preds_raw = scaler.inverse_transform(preds_scaled)
+    targets_raw = scaler.inverse_transform(targets_scaled)
+
+    # 3. Compute Pearson R on raw scale (or scaled scale—Pearson is scale-invariant!)
+    metrics = compute_metrics(preds_raw, targets_raw, target_names)
+    metrics["val_loss"] = total_loss # Loss in Z-score normalized space
+    
+    return metrics
 
 # =====================================================================
 # 4. MAIN TRAINING EXECUTION
@@ -160,8 +193,9 @@ def evaluate(model, dataloader, criterion, device, target_names):
 def main():
     # Pipeline configurations
     MAPPING_CSV = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_mapping.csv"
+    MAPPING_CSV_LONG = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_mapping_long.csv"
     FASTA_FILE  = "/home/ada_h/hic_mesc_project/HiC_LegNet_preprocessing_200bp/hic_anchor_sequences.fasta"
-    CHECKPOINT_DIR = "/home/ada_h/hic_mesc_project/model_results/checkpoints_200bp_attention_pooling_dilatation"
+    CHECKPOINT_DIR = "/home/ada_h/hic_mesc_project/model_results/checkpoints_200bp_new_gc_adjusted_target_scaled_distance"
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
     BEST_MODEL_PATH = os.path.join(CHECKPOINT_DIR, "best_paired_legnet.pt")
@@ -180,8 +214,9 @@ def main():
     print(f"Using compute device: {device}")
 
     # 1. Prepare DataLoaders
-    train_loader, val_loader, test_loader = get_hic_dataloaders(
+    train_loader, val_loader, test_loader, scaler = get_scaled_hic_dataloaders(
         mapping_csv=MAPPING_CSV,
+        mapping_long_csv=MAPPING_CSV_LONG,
         fasta_file=FASTA_FILE,
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
@@ -189,11 +224,10 @@ def main():
     )
 
     # 2. Instantiate Model
-    model = PairedLegNet(
+    model = PairedLegNetWithContext(
         in_channels=4, 
         block_channels=[64, 128, 256], 
-        num_targets=4, 
-        fusion_type="symmetric"
+        num_targets=4
     ).to(device)
 
     # 3. Loss, Optimizer, Scheduler & Early Stopping
@@ -212,7 +246,7 @@ def main():
         start_time = time.time()
 
         train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
-        val_metrics, _, _ = evaluate(model, val_loader, criterion, device, TARGET_NAMES)
+        val_metrics = evaluate_scaled(model, val_loader, criterion, scaler, device, TARGET_NAMES)
         
         scheduler.step()
         elapsed = time.time() - start_time

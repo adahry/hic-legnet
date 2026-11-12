@@ -184,3 +184,88 @@ class PairedLegNet(nn.Module):
             fused = torch.cat([feat_left, feat_right], dim=1)
 
         return self.head(fused)
+
+# Modified Head in PairedLegNet:
+class PairedLegNetWithGC(nn.Module):
+    def __init__(self, in_channels=4, block_channels=[64, 128, 256], num_targets=4):
+        super().__init__()
+        self.encoder = LegNetEncoder(in_channels=in_channels, block_channels=block_channels)
+        feature_dim = block_channels[-1]
+        
+        # 3 * feature_dim from symmetric fusion + 2 channels for left/right GC content
+        fusion_dim = (feature_dim * 3) + 2
+
+        self.head = nn.Sequential(
+            nn.Linear(fusion_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.SiLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.SiLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, num_targets)
+        )
+
+    def forward(self, left_seq, right_seq):
+        # Sum along channel indices 1 and 2 (C and G) and divide by sequence length
+        # Shape of left_gc & right_gc becomes (Batch, 1) [2D tensor]
+        left_gc = left_seq[:, [1, 2], :].sum(dim=(1, 2)) / left_seq.shape[-1]   # (Batch,)
+        right_gc = right_seq[:, [1, 2], :].sum(dim=(1, 2)) / right_seq.shape[-1] # (Batch,)
+        
+        # Unsqueeze to make shapes (Batch, 1) and concatenate to (Batch, 2)
+        left_gc = left_gc.unsqueeze(1)
+        right_gc = right_gc.unsqueeze(1)
+        gc_features = torch.cat([left_gc, right_gc], dim=1) # (Batch, 2)
+
+        # Encode left and right sequences -> (Batch, 256)
+        feat_left = self.encoder(left_seq)
+        feat_right = self.encoder(right_seq)
+
+        # Symmetric fusion -> each is (Batch, 256)
+        sum_feat = feat_left + feat_right
+        diff_feat = torch.abs(feat_left - feat_right)
+        prod_feat = feat_left * feat_right
+        
+        # All tensors are now 2D: (Batch, 256*3 + 2) -> (Batch, 770)
+        fused = torch.cat([sum_feat, diff_feat, prod_feat, gc_features], dim=1)
+
+        return self.head(fused)
+
+class PairedLegNetWithContext(nn.Module):
+    def __init__(self, in_channels=4, block_channels=[64, 128, 256], num_targets=4):
+        super().__init__()
+        self.encoder = LegNetEncoder(in_channels=in_channels, block_channels=block_channels)
+        feature_dim = block_channels[-1]
+        
+        # 3 * feature_dim (fusion) + 2 (GC content) + 1 (log distance)
+        fusion_dim = (feature_dim * 3) + 2 + 1
+
+        self.head = nn.Sequential(
+            nn.Linear(fusion_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.SiLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.SiLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, num_targets)
+        )
+
+    def forward(self, left_seq, right_seq, log_distance):
+        # 1. Sequence GC features
+        left_gc = (left_seq[:, [1, 2], :].sum(dim=(1, 2)) / left_seq.shape[-1]).unsqueeze(1)
+        right_gc = (right_seq[:, [1, 2], :].sum(dim=(1, 2)) / right_seq.shape[-1]).unsqueeze(1)
+        
+        # 2. Sequence representations
+        feat_left = self.encoder(left_seq)
+        feat_right = self.encoder(right_seq)
+
+        # 3. Symmetric fusion
+        sum_feat = feat_left + feat_right
+        diff_feat = torch.abs(feat_left - feat_right)
+        prod_feat = feat_left * feat_right
+        
+        # Concatenate sequence features + GC content + Log Distance
+        fused = torch.cat([sum_feat, diff_feat, prod_feat, left_gc, right_gc, log_distance], dim=1)
+
+        return self.head(fused)
