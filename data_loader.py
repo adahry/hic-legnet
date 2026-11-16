@@ -61,7 +61,7 @@ class TargetScaler:
         self.is_fitted = False
 
     def fit(self, targets_array):
-        """Fit scaler using ONLY training data targets array (N, 4)."""
+        """Fit scaler using ONLY training data targets array (N, 3)."""
         log_targets = np.log1p(np.maximum(0, targets_array))
         self.means = np.mean(log_targets, axis=0)
         self.stds = np.std(log_targets, axis=0) + 1e-8 # Avoid division by zero
@@ -153,8 +153,11 @@ def get_scaled_hic_dataloaders(
 
     # 3. Merge log_distance directly into your wide dataframe
     df = pd.merge(df_wide, coords[["loop_id", "log_distance"]], on="loop_id", how="left")
-    target_cols = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+    target_cols = ["minusATP", "minusRad", "minusATPRAD"]
+    epsilon = 1e-8
 
+    #df[target_cols] = np.log2((df[target_cols] + epsilon).div(df["NT"] + epsilon, axis=0))
+    df[target_cols] = df[target_cols].sub(df["NT"], axis=0)
     train_df = df[df["split"] == "train"].reset_index(drop=True)
     val_df   = df[df["split"] == "val"].reset_index(drop=True)
     test_df  = df[df["split"] == "test"].reset_index(drop=True)

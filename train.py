@@ -24,7 +24,7 @@ def compute_metrics(predictions, targets, target_names=None):
     and Pearson Correlation Coefficients (R).
     """
     if target_names is None:
-        target_names = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+        target_names = ["minusATP", "minusRad", "minusATPRAD"]
 
     num_targets = targets.shape[1]
     mse_per_target = np.mean((predictions - targets) ** 2, axis=0)
@@ -114,7 +114,7 @@ def build_model(args, device):
     candidate_kwargs = {
         "in_channels": 4,
         "block_channels": args.channels,
-        "num_targets": 4,
+        "num_targets": 3,
         "dropout": args.dropout,
         "pool_type": args.pool,           # 'attn' or 'avg'
         "use_dilation": args.dilated,     # True or False
@@ -262,10 +262,10 @@ def main():
     # Resolve dataset paths dynamically based on --window and --subset
     data_dir = os.path.join(args.base_dir, f"HiC_LegNet_preprocessing_{args.window}")
     if args.subset == "full":
-        mapping_csv = os.path.join(data_dir, "hic_anchor_mapping.csv")
+        mapping_csv = os.path.join(data_dir, "hic_anchor_mapping_with_zscore.csv")
         mapping_long_csv = os.path.join(data_dir, "hic_anchor_mapping_long.csv")
     else:
-        mapping_csv = os.path.join(data_dir, f"hic_anchor_mapping_{args.subset}.csv")
+        mapping_csv = os.path.join(data_dir, f"hic_anchor_mapping_{args.subset}_with_zscore.csv")
         mapping_long_csv = os.path.join(data_dir, f"hic_anchor_mapping_long_{args.subset}.csv")
 
     fasta_file = os.path.join(data_dir, "hic_anchor_sequences.fasta")
@@ -284,7 +284,7 @@ def main():
         json.dump(vars(args), f, indent=4)
 
     best_model_path = os.path.join(checkpoint_dir, "best_paired_legnet.pt")
-    target_names = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+    target_names = ["minusATP", "minusRad", "minusATPRAD"]
     use_distance = (args.model == "context") and (not args.no_dist)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

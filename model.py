@@ -169,7 +169,7 @@ class LegNetEncoder(nn.Module):
 # 4. SHARED REGRESSION HEAD BUILDER
 # =====================================================================
 
-def _build_mlp_head(fusion_dim, num_targets=4, dropout=0.3):
+def _build_mlp_head(fusion_dim, num_targets=3, dropout=0.3):
     return nn.Sequential(
         nn.Linear(fusion_dim, 256),
         nn.BatchNorm1d(256),
@@ -204,7 +204,7 @@ class PairedLegNet(nn.Module):
         self,
         in_channels=4,
         block_channels=[64, 128, 256],
-        num_targets=4,
+        num_targets=3,
         fusion_type="symmetric",
         pool_type="attn",
         use_dilation=True,
@@ -244,7 +244,7 @@ class PairedLegNetWithGC(nn.Module):
         self,
         in_channels=4,
         block_channels=[64, 128, 256],
-        num_targets=4,
+        num_targets=3,
         fusion_type="symmetric",
         pool_type="attn",
         use_dilation=True,
@@ -290,7 +290,7 @@ class PairedLegNetWithContext(nn.Module):
         self,
         in_channels=4,
         block_channels=[64, 128, 256],
-        num_targets=4,
+        num_targets=3,
         fusion_type="symmetric",
         pool_type="attn",
         use_dilation=True,
