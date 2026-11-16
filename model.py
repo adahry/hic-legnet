@@ -23,24 +23,20 @@ class SqueezeExcite(nn.Module):
 
 
 class AttentionPooling1d(nn.Module):
-    """
-    Attention-based Pooling to replace flat global average pooling.
-    Learns spatial weights over sequence length (L) to focus on motif peaks
-    and ignore uninformative background DNA in longer 500bp/1000bp windows.
-    """
-    def __init__(self, in_channels):
+    def __init__(self, in_channels, attn_dropout=0.2):
         super().__init__()
         self.attn = nn.Sequential(
             nn.Conv1d(in_channels, max(1, in_channels // 2), kernel_size=1),
             nn.SiLU(),
             nn.Conv1d(max(1, in_channels // 2), 1, kernel_size=1),
-            nn.Softmax(dim=-1)
         )
+        self.attn_dropout = nn.Dropout(attn_dropout)
 
     def forward(self, x, return_weights=False):
-        # x shape: (Batch, Channels, Length)
-        weights = self.attn(x)                   # Shape: (Batch, 1, Length)
-        pooled = torch.sum(x * weights, dim=-1)  # Weighted spatial sum -> (Batch, Channels)
+        logits = self.attn(x)
+        weights = torch.softmax(logits, dim=-1)
+        weights = self.attn_dropout(weights)      # <-- Forces model to use multiple motifs
+        pooled = torch.sum(x * weights, dim=-1)
         if return_weights:
             return pooled, weights
         return pooled
@@ -169,15 +165,14 @@ class LegNetEncoder(nn.Module):
 # 4. SHARED REGRESSION HEAD BUILDER
 # =====================================================================
 
-def _build_mlp_head(fusion_dim, num_targets=3, dropout=0.3):
+def _build_mlp_head(fusion_dim, num_targets=3, dropout=0.4):
     return nn.Sequential(
-        nn.Linear(fusion_dim, 256),
-        nn.BatchNorm1d(256),
+        nn.LayerNorm(fusion_dim),          # <-- Equalizes sum, diff, and prod scales
+        nn.Dropout(dropout),               
+        nn.Linear(fusion_dim, 128),        
+        nn.BatchNorm1d(128),
         nn.SiLU(),
         nn.Dropout(dropout),
-        nn.Linear(256, 128),
-        nn.SiLU(),
-        nn.Dropout(max(0.0, dropout - 0.1)),
         nn.Linear(128, num_targets)
     )
 

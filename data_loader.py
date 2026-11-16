@@ -3,6 +3,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 
+
 # =====================================================================
 # 1. FASTA & ONE-HOT HELPERS
 # =====================================================================
@@ -51,34 +52,19 @@ def reverse_complement_onehot(tensor):
 # =====================================================================
 
 class TargetScaler:
-    """
-    Applies log1p followed by Z-score standardization:
-    y_scaled = (log1p(y) - mean) / std
-    """
     def __init__(self):
         self.means = None
         self.stds = None
-        self.is_fitted = False
 
     def fit(self, targets_array):
-        """Fit scaler using ONLY training data targets array (N, 3)."""
-        log_targets = np.log1p(np.maximum(0, targets_array))
-        self.means = np.mean(log_targets, axis=0)
-        self.stds = np.std(log_targets, axis=0) + 1e-8 # Avoid division by zero
-        self.is_fitted = True
+        self.means = np.mean(targets_array, axis=0)
+        self.stds = np.std(targets_array, axis=0) + 1e-8
 
     def transform(self, targets_array):
-        if not self.is_fitted:
-            raise RuntimeError("TargetScaler must be fitted on training data before calling transform()!")
-        log_targets = np.log1p(np.maximum(0, targets_array))
-        return (log_targets - self.means) / self.stds
+        return (targets_array - self.means) / self.stds
 
     def inverse_transform(self, scaled_targets_array):
-        """Reverts predictions back to original target scale for evaluation."""
-        log_targets = (scaled_targets_array * self.stds) + self.means
-        return np.expm1(log_targets)
-
-
+        return (scaled_targets_array * self.stds) + self.means
 # =====================================================================
 # 3. DATASET CLASS
 # =====================================================================
@@ -111,9 +97,7 @@ class ScaledHiCLoopDataset(Dataset):
 
         if self.augment_rc:
             if torch.rand(1).item() > 0.5:
-                left_tensor = reverse_complement_onehot(left_tensor)
-            if torch.rand(1).item() > 0.5:
-                right_tensor = reverse_complement_onehot(right_tensor)
+                left_tensor, right_tensor = (reverse_complement_onehot(right_tensor),reverse_complement_onehot(left_tensor))
 
         # FIX: Access the pre-calculated log_distance directly by index
         dist_tensor = torch.tensor([self.log_distances[idx]], dtype=torch.float32)
