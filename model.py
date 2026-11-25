@@ -16,7 +16,7 @@ class SqueezeExcite(nn.Module):
         self.fc2 = nn.Linear(reduced, channels)
 
     def forward(self, x):
-        se = x.mean(dim=-1)  # Global average pooling across sequence length
+        se = x.mean(dim=-1) + x.amax(dim=-1)  # Global average pooling across sequence length
         se = F.silu(self.fc1(se))
         se = torch.sigmoid(self.fc2(se)).unsqueeze(-1)
         return x * se
@@ -122,7 +122,8 @@ class LegNetEncoder(nn.Module):
         block_channels=[64, 128, 256],
         kernel_size=7,
         use_dilation=True,
-        pool_type="attn"
+        pool_type="attn",
+        pool_size=2
     ):
         super().__init__()
 
@@ -140,14 +141,16 @@ class LegNetEncoder(nn.Module):
 
         layers = []
         curr_channels = stem_channels
-        for out_ch, dil in zip(block_channels, dilations):
+        for i, (out_ch, dil) in enumerate(zip(block_channels, dilations)):
             layers.append(
-                LegNetBlock(curr_channels, out_ch, expand_factor=2, kernel_size=kernel_size, dilation=dil)
-            )
+                LegNetBlock(curr_channels, out_ch, expand_factor=2, kernel_size=kernel_size, dilation=dil))
+            if pool_size is not None and i < len(block_channels) - 1:
+                layers.append(nn.MaxPool1d(kernel_size=pool_size))
+
             curr_channels = out_ch
 
         self.blocks = nn.Sequential(*layers)
-
+        self.drop = nn.Dropout1d(0.2)
         if pool_type == "attn":
             self.global_pool = AttentionPooling1d(block_channels[-1])
         elif pool_type in ("avg", "max"):
@@ -158,6 +161,7 @@ class LegNetEncoder(nn.Module):
     def forward(self, x, return_weights=False):
         x = self.stem(x)
         x = self.blocks(x)
+        x = self.drop(x)
         return self.global_pool(x, return_weights=return_weights)
 
 
@@ -165,7 +169,7 @@ class LegNetEncoder(nn.Module):
 # 4. SHARED REGRESSION HEAD BUILDER
 # =====================================================================
 
-def _build_mlp_head(fusion_dim, num_targets=3, dropout=0.4):
+def _build_mlp_head(fusion_dim, num_targets=4, dropout=0.4):
     return nn.Sequential(
         nn.LayerNorm(fusion_dim),          # <-- Equalizes sum, diff, and prod scales
         nn.Dropout(dropout),               
@@ -199,7 +203,7 @@ class PairedLegNet(nn.Module):
         self,
         in_channels=4,
         block_channels=[64, 128, 256],
-        num_targets=3,
+        num_targets=4,
         fusion_type="symmetric",
         pool_type="attn",
         use_dilation=True,
@@ -239,7 +243,7 @@ class PairedLegNetWithGC(nn.Module):
         self,
         in_channels=4,
         block_channels=[64, 128, 256],
-        num_targets=3,
+        num_targets=4,
         fusion_type="symmetric",
         pool_type="attn",
         use_dilation=True,

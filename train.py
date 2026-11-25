@@ -114,7 +114,7 @@ def build_model(args, device):
     candidate_kwargs = {
         "in_channels": 4,
         "block_channels": args.channels,
-        "num_targets": 3,
+        "num_targets": 4,
         "dropout": args.dropout,
         "pool_type": args.pool,           # 'attn' or 'avg'
         "use_dilation": args.dilated,     # True or False

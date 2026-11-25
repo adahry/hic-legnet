@@ -137,11 +137,18 @@ def get_scaled_hic_dataloaders(
 
     # 3. Merge log_distance directly into your wide dataframe
     df = pd.merge(df_wide, coords[["loop_id", "log_distance"]], on="loop_id", how="left")
-    target_cols = ["minusATP", "minusRad", "minusATPRAD"]
+    #target_cols = ["minusATP", "minusRad", "minusATPRAD"]
     epsilon = 1e-8
-
     #df[target_cols] = np.log2((df[target_cols] + epsilon).div(df["NT"] + epsilon, axis=0))
-    df[target_cols] = df[target_cols].sub(df["NT"], axis=0)
+    #df[target_cols] = df[target_cols].sub(df["NT"], axis=0)
+    perturbation_cols = ["minusATP", "minusRad", "minusATPRAD"]
+
+    # Compute deltas relative to NT while keeping raw NT intact
+    for col in perturbation_cols:
+        df[col] = df[col] - df["NT"]
+
+    # Train on all 4 targets (NT acts as a high-SNR auxiliary anchor target)
+    target_cols = ["NT"] + perturbation_cols
     train_df = df[df["split"] == "train"].reset_index(drop=True)
     val_df   = df[df["split"] == "val"].reset_index(drop=True)
     test_df  = df[df["split"] == "test"].reset_index(drop=True)
