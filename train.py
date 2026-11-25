@@ -9,6 +9,8 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import numpy as np
 import pandas as pd
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+
 
 from model import PairedLegNet, PairedLegNetWithGC, PairedLegNetWithContext
 from data_loader import get_scaled_hic_dataloaders
@@ -18,7 +20,7 @@ from data_loader import get_scaled_hic_dataloaders
 # 1. METRICS CALCULATOR (PEARSON R & MSE)
 # =====================================================================
 
-def compute_metrics(predictions, targets, target_names=None):
+def compute_metrics_regression(predictions, targets, target_names=None):
     """
     Computes overall and per-target Mean Squared Error (MSE)
     and Pearson Correlation Coefficients (R).
@@ -55,6 +57,37 @@ def compute_metrics(predictions, targets, target_names=None):
     return metrics_dict
 
 
+def compute_metrics(predictions, targets, target_names=None):
+    if target_names is None:
+        target_names = ["C1", "C2", "C3", "C4", "C5"]
+
+    labels = list(range(len(target_names)))
+
+    if predictions.ndim == 2:
+        pred_classes = np.argmax(predictions, axis=1)
+    else:
+        pred_classes = predictions.astype(int)
+
+    targets = targets.reshape(-1).astype(int)
+
+    overall_acc = float(accuracy_score(targets, pred_classes))
+    macro_f1 = float(f1_score(targets, pred_classes, labels=labels, average="macro", zero_division=0))
+
+    f1_per_class = f1_score(targets, pred_classes, labels=labels, average=None, zero_division=0)
+    prec_per_class = precision_score(targets, pred_classes, labels=labels, average=None, zero_division=0)
+    rec_per_class = recall_score(targets, pred_classes, labels=labels, average=None, zero_division=0)
+
+    metrics_dict = {
+        "overall_accuracy": overall_acc,
+        "overall_macro_f1": macro_f1,
+    }
+
+    for name, f1_val, p_val, r_val in zip(target_names, f1_per_class, prec_per_class, rec_per_class):
+        metrics_dict[f"f1_{name}"] = float(f1_val)
+        metrics_dict[f"precision_{name}"] = float(p_val)
+        metrics_dict[f"recall_{name}"] = float(r_val)
+
+    return metrics_dict
 # =====================================================================
 # 2. EARLY STOPPING CLASS
 # =====================================================================
@@ -114,7 +147,7 @@ def build_model(args, device):
     candidate_kwargs = {
         "in_channels": 4,
         "block_channels": args.channels,
-        "num_targets": 4,
+        "num_targets": 5,
         "dropout": args.dropout,
         "pool_type": args.pool,           # 'attn' or 'avg'
         "use_dilation": args.dilated,     # True or False
@@ -168,7 +201,7 @@ def train_one_epoch(model, dataloader, criterion, optimizer, device, use_distanc
 
 
 @torch.no_grad()
-def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names, use_distance=True, return_preds=False):
+def evaluate_scaled(model, dataloader, criterion,  device, target_names, use_distance=True, return_preds=False):
     model.eval()
     running_loss = 0.0
     all_preds_scaled = []
@@ -189,13 +222,10 @@ def evaluate_scaled(model, dataloader, criterion, scaler, device, target_names, 
 
     total_loss = running_loss / len(dataloader.dataset)
 
-    preds_scaled = np.concatenate(all_preds_scaled, axis=0)
-    targets_scaled = np.concatenate(all_targets_scaled, axis=0)
+    preds_raw = np.concatenate(all_preds_scaled, axis=0)
+    targets_raw = np.concatenate(all_targets_scaled, axis=0)
 
-    # Inverse-transform back to raw scale for true evaluation metrics
-    preds_raw = scaler.inverse_transform(preds_scaled)
-    targets_raw = scaler.inverse_transform(targets_scaled)
-
+    
     metrics = compute_metrics(preds_raw, targets_raw, target_names)
     metrics["loss_scaled"] = total_loss
 
@@ -222,7 +252,7 @@ def parse_args():
                         help="Optional custom name for checkpoint directory")
 
     # Model Architecture Arguments
-    parser.add_argument("--model", type=str, default="context", choices=["base", "gc", "context"],
+    parser.add_argument("--model", type=str, default="base", choices=["base", "gc", "context"],
                         help="Model class: 'base' (seq-only), 'gc' (seq+GC), 'context' (seq+distance)")
     parser.add_argument("--channels", type=int, nargs="+", default=[64, 128, 256],
                         help="Channel progression across LegNet blocks")
@@ -234,7 +264,7 @@ def parse_args():
                         help="Disable/zero distance input even when using 'context' model")
     parser.add_argument("--dropout", type=float, default=0.2,
                         help="Dropout probability (increase to 0.3 for smaller distance subsets)")
-    parser.add_argument("--loss", type=str, default="mse", choices=["mse", "huber"],
+    parser.add_argument("--loss", type=str, default="cross_entropy", choices=["mse", "huber", "cross_entropy"],
                         help="Loss function: 'mse' (MSELoss) or 'huber' (SmoothL1Loss)")
     parser.add_argument("--huber_beta", type=float, default=1.0,
                         help="Beta threshold for SmoothL1Loss (in Z-score units)")
@@ -262,10 +292,10 @@ def main():
     # Resolve dataset paths dynamically based on --window and --subset
     data_dir = os.path.join(args.base_dir, f"HiC_LegNet_preprocessing_{args.window}")
     if args.subset == "full":
-        mapping_csv = os.path.join(data_dir, "hic_anchor_mapping.csv")
+        mapping_csv = os.path.join(data_dir, "hic_anchor_mapping_and_loops_classification.csv")
         mapping_long_csv = os.path.join(data_dir, "hic_anchor_mapping_long.csv")
     else:
-        mapping_csv = os.path.join(data_dir, f"hic_anchor_mapping_{args.subset}.csv")
+        mapping_csv = os.path.join(data_dir, f"hic_anchor_mapping_{args.subset}_with_zscore_and_loops_classification.csv")
         mapping_long_csv = os.path.join(data_dir, f"hic_anchor_mapping_long_{args.subset}.csv")
 
     fasta_file = os.path.join(data_dir, "hic_anchor_sequences.fasta")
@@ -284,7 +314,8 @@ def main():
         json.dump(vars(args), f, indent=4)
 
     best_model_path = os.path.join(checkpoint_dir, "best_paired_legnet.pt")
-    target_names = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+    #target_names = ["NT", "minusATP", "minusRad", "minusATPRAD"]
+    target_names = ["C1", "C2", "C3", "C4", "C5"]
     use_distance = (args.model == "context") and (not args.no_dist)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -294,7 +325,7 @@ def main():
     print(f"Use Distance Input:   {use_distance}\n")
 
     # 1. Prepare DataLoaders
-    train_loader, val_loader, test_loader, scaler = get_scaled_hic_dataloaders(
+    train_loader, val_loader, test_loader, class_weights = get_scaled_hic_dataloaders(
         mapping_csv=mapping_csv,
         mapping_long_csv=mapping_long_csv,
         fasta_file=fasta_file,
@@ -309,8 +340,13 @@ def main():
     # 3. Loss, Optimizer, Scheduler & Early Stopping
     if args.loss == "huber":
         criterion = nn.SmoothL1Loss(beta=args.huber_beta)
-    else:
+    elif args.loss == 'cross_entropy':
+        class_weights_tensor = torch.tensor(class_weights, dtype=torch.float32).to(device)
+        criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
+    elif args.loss == 'mse':
         criterion = nn.MSELoss()
+    else:
+        raise ValueError(f"Unsupported loss function: {args.loss}")
     
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
@@ -329,7 +365,7 @@ def main():
             model, train_loader, criterion, optimizer, device, use_distance=use_distance
         )
         val_metrics = evaluate_scaled(
-            model, val_loader, criterion, scaler, device, target_names, use_distance=use_distance
+            model, val_loader, criterion, device, target_names, use_distance=use_distance
         )
 
         scheduler.step()
@@ -338,24 +374,24 @@ def main():
 
         print(
             f"Epoch {epoch:02d}/{args.epochs:02d} [{elapsed:.1f}s] | "
-            f"Train MSE: {train_loss:.4f} | "
-            f"Val MSE (scaled): {val_metrics['loss_scaled']:.4f} | "
-            f"Val Pearson R: {val_metrics['overall_pearson']:.4f} | "
+            f"Train Loss: {train_loss:.4f} | "
+            f"Val Loss (scaled): {val_metrics['loss_scaled']:.4f} | "
+            f"Val F1 Score: {val_metrics['overall_macro_f1']:.4f} | "
             f"LR: {current_lr:.2e}"
         )
 
-        r_str = " | ".join([f"{name}: {val_metrics[f'pearson_{name}']:.3f}" for name in target_names])
-        print(f"   Per-Target Pearson R -> {r_str}")
+        r_str = " | ".join([f"{name}: {val_metrics[f'f1_{name}']:.3f}" for name in target_names])
+        print(f"   Per-Target F1 Score -> {r_str}")
 
         history.append({
             "epoch": epoch,
             "train_loss": train_loss,
             "val_loss_scaled": val_metrics["loss_scaled"],
-            "val_overall_pearson": val_metrics["overall_pearson"],
-            **{f"val_pearson_{n}": val_metrics[f"pearson_{n}"] for n in target_names}
+            "val_overall_macro_f1": val_metrics["overall_macro_f1"],
+            **{f"val_f1_{n}": val_metrics[f"f1_{n}"] for n in target_names}
         })
 
-        early_stopping(val_metrics["overall_pearson"], model)
+        early_stopping(val_metrics["overall_macro_f1"], model)
         if early_stopping.early_stop:
             print("\nEarly stopping triggered. Training stopped.")
             break
@@ -372,20 +408,21 @@ def main():
 
     model.load_state_dict(torch.load(best_model_path, map_location=device))
     test_metrics, test_preds, test_targets = evaluate_scaled(
-        model, test_loader, criterion, scaler, device, target_names,
+        model, test_loader, criterion, device, target_names,
         use_distance=use_distance, return_preds=True
     )
 
-    print(f"\nTest MSE (Overall, raw scale): {test_metrics['overall_mse']:.4f}")
-    print(f"Test Pearson R (Overall):      {test_metrics['overall_pearson']:.4f}\n")
+    print(f"\nTest Accuracy (Overall, raw scale): {test_metrics['overall_accuracy']:.4f}")
+    print(f"Test F1 Score (Overall):      {test_metrics['overall_macro_f1']:.4f}\n")
 
     print("Detailed Test Breakdown:")
     results_summary = []
     for name in target_names:
-        mse_v = test_metrics[f"mse_{name}"]
-        r_v = test_metrics[f"pearson_{name}"]
-        print(f"  - Target '{name}': MSE = {mse_v:.4f} | Pearson R = {r_v:.4f}")
-        results_summary.append({"Target": name, "MSE": mse_v, "Pearson_R": r_v})
+        p_v = test_metrics[f"precision_{name}"]
+        r_v = test_metrics[f"recall_{name}"]
+        f1_v = test_metrics[f"f1_{name}"]
+        print(f"  - Target '{name}': Precision = {p_v:.4f} | Recall = {r_v:.4f} | F1 Score = {f1_v:.4f}")
+        results_summary.append({"Target": name, "Precision": p_v, "Recall": r_v, "F1_Score": f1_v})
 
     res_df = pd.DataFrame(results_summary)
     res_df.to_csv(os.path.join(checkpoint_dir, "test_metrics_summary.csv"), index=False)
