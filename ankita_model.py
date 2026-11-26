@@ -39,7 +39,7 @@ class AkitaAnchorEncoder(nn.Module):
             AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=2, dropout=dropout),
             AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=4, dropout=dropout),
             AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=8, dropout=dropout),
-            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilahation=16, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=16, dropout=dropout),
         )
         self.attn_proj = nn.Conv1d(hidden_dim, 1, kernel_size=1)
 

@@ -13,7 +13,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
 from ankita_model import SiameseAkita10kbMultiTask
-
+from track_training import ExperimentTracker
 
 class Binned10kbLoopDataset(Dataset):
     def __init__(self, df, anchor_dict, reg_targets=None, augment_rc=False):
@@ -198,16 +198,20 @@ def main():
     scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
     out_dir = os.path.join(args.base_dir, "model_results", "exp_akita_10kb_atac_rpgc")
-    os.makedirs(out_dir, exist_ok=True)
-    best_path = os.path.join(out_dir, "best_akita_10kb.pt")
-
-    best_f1 = -1.0
+    tracker = ExperimentTracker(
+        out_dir=out_dir,
+        args=args,
+        dist_scaler=dist_scaler,
+        reg_cols=candidate_reg_cols if has_reg else [],
+    )
     wait = 0
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
+        # --- Training ---
         model.train()
         tr_loss = 0.0
+        tr_logits, tr_y = [], []
         for l_x, r_x, dist, y_cls, y_reg in train_loader:
             l_x, r_x = l_x.to(device), r_x.to(device)
             dist, y_cls, y_reg = dist.to(device), y_cls.to(device), y_reg.to(device)
@@ -220,30 +224,49 @@ def main():
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+
             tr_loss += loss.item() * l_x.size(0)
+            tr_logits.append(logits.detach().cpu().numpy())
+            tr_y.append(y_cls.cpu().numpy())
 
         tr_loss /= len(train_ds)
+        tr_metrics = compute_cls_metrics(np.concatenate(tr_logits), np.concatenate(tr_y))
         scheduler.step()
 
-        # Validation
+        # --- Validation ---
         model.eval()
+        val_loss = 0.0
         all_logits, all_y = [], []
         with torch.no_grad():
-            for l_x, r_x, dist, y_cls, _ in val_loader:
-                logits, _ = model(l_x.to(device), r_x.to(device), dist.to(device))
-                all_logits.append(logits.cpu().numpy())
-                all_y.append(y_cls.numpy())
+            for l_x, r_x, dist, y_cls, y_reg in val_loader:
+                l_x, r_x = l_x.to(device), r_x.to(device)
+                dist, y_cls, y_reg = dist.to(device), y_cls.to(device), y_reg.to(device)
 
+                logits, reg_preds = model(l_x, r_x, dist)
+                loss = cls_criterion(logits, y_cls)
+                if has_reg and reg_preds is not None:
+                    loss = loss + args.reg_weight * reg_criterion(reg_preds, y_reg)
+
+                val_loss += loss.item() * l_x.size(0)
+                all_logits.append(logits.cpu().numpy())
+                all_y.append(y_cls.cpu().numpy())
+
+        val_loss /= len(val_ds)
         metrics = compute_cls_metrics(np.concatenate(all_logits), np.concatenate(all_y))
+        metrics["val_loss"] = val_loss
+        metrics["train_acc"] = tr_metrics["acc"]
+        metrics["train_macro_f1"] = tr_metrics["macro_f1"]
+
         dt = time.time() - t0
         print(
             f"Epoch {epoch:02d}/{args.epochs:02d} [{dt:.1f}s] | "
-            f"Train Loss: {tr_loss:.4f} | Val Acc: {metrics['acc']:.4f} | Val Macro F1: {metrics['macro_f1']:.4f}"
+            f"Loss: {tr_loss:.4f} / {val_loss:.4f} | "
+            f"Acc: {tr_metrics['acc']:.4f} / {metrics['acc']:.4f} | "
+            f"Macro F1: {tr_metrics['macro_f1']:.4f} / {metrics['macro_f1']:.4f}"
         )
 
-        if metrics["macro_f1"] > best_f1 + 1e-4:
-            best_f1 = metrics["macro_f1"]
-            torch.save(model.state_dict(), best_path)
+        improved = tracker.log_epoch(epoch, tr_loss, metrics, model)
+        if improved:
             wait = 0
         else:
             wait += 1
@@ -251,8 +274,10 @@ def main():
                 print("Early stopping triggered.")
                 break
 
+    tracker.save_learning_curves()
+
     # Final Test Evaluation
-    model.load_state_dict(torch.load(best_path, map_location=device))
+    model.load_state_dict(torch.load(tracker.best_ckpt_path, map_location=device))
     model.eval()
     test_logits, test_y = [], []
     with torch.no_grad():
@@ -261,7 +286,10 @@ def main():
             test_logits.append(logits.cpu().numpy())
             test_y.append(y_cls.numpy())
 
-    test_metrics = compute_cls_metrics(np.concatenate(test_logits), np.concatenate(test_y))
+    test_logits_arr = np.concatenate(test_logits)
+    test_y_arr = np.concatenate(test_y)
+    test_metrics = compute_cls_metrics(test_logits_arr, test_y_arr)
+    tracker.generate_test_report(test_df, test_logits_arr, test_y_arr, test_metrics)
     print("\n=== HELD-OUT TEST RESULTS (AKITA 10KB + RPGC ATAC + GC + DIST) ===")
     print(f"Test Accuracy: {test_metrics['acc']:.4f} | Test Macro F1: {test_metrics['macro_f1']:.4f}")
     for c in ["C1", "C2", "C3", "C4", "C5"]:
