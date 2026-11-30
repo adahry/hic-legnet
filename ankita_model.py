@@ -1,156 +1,132 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
-class ResConv1D(nn.Module):
-    """Pre-activation 1D residual block with configurable kernel size and dilation."""
-    def __init__(self, channels, kernel_size=7, dilation=1, dropout=0.15):
+class AkitaDilatedBlock(nn.Module):
+    """Akita/Basenji-inspired dilated residual block for genomic tracks."""
+    def __init__(self, channels: int, kernel_size: int = 5, dilation: int = 1, dropout: float = 0.2):
         super().__init__()
         padding = (kernel_size - 1) * dilation // 2
         self.net = nn.Sequential(
             nn.BatchNorm1d(channels),
             nn.GELU(),
-            nn.Conv1d(
-                channels, channels,
-                kernel_size=kernel_size,
-                dilation=dilation,
-                padding=padding,
-                bias=False,
-            ),
-            nn.Dropout(dropout),
+            nn.Conv1d(channels, channels, kernel_size=kernel_size, padding=padding, dilation=dilation, bias=False),
             nn.BatchNorm1d(channels),
             nn.GELU(),
-            nn.Conv1d(
-                channels, channels,
-                kernel_size=kernel_size,
-                dilation=1,
-                padding=kernel_size // 2,
-                bias=False,
-            ),
             nn.Dropout(dropout),
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.net(x)
 
 
-class AttentionPool1D(nn.Module):
-    def __init__(self, channels):
+class AkitaAnchorEncoder(nn.Module):
+    """
+    Encodes a 10 kb anchor at 1 bp resolution -> L=10,000 bins.
+    Input channels: [A, C, G, T, NT_ATAC] -> shape (B, 5, 10000).
+    """
+    def __init__(self, in_channels: int = 5, hidden_dim: int = 128, dropout: float = 0.2):
         super().__init__()
-        self.attn = nn.Conv1d(channels, 1, kernel_size=1)
+        self.stem = nn.Sequential(
+            nn.Conv1d(in_channels, hidden_dim, kernel_size=7, padding=3, bias=False),
+            nn.BatchNorm1d(hidden_dim),
+            nn.GELU(),
+        )
+        # Scaled from (1..16) for L=200 to (1..1024) for L=10,000 (1 bp resolution)
+        self.tower = nn.Sequential(
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=1, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=2, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=4, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=8, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=16, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=32, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=64, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=128, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=256, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=512, dropout=dropout),
+            AkitaDilatedBlock(hidden_dim, kernel_size=5, dilation=1024, dropout=dropout),
+        )
+        self.attn_proj = nn.Conv1d(hidden_dim, 1, kernel_size=1)
 
-    def forward(self, x):
-        weights = F.softmax(self.attn(x), dim=-1)
-        return (x * weights).sum(dim=-1)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.tower(self.stem(x))                     # (B, C, 10000)
+        weights = torch.softmax(self.attn_proj(h), dim=-1)
+        attn_pool = (h * weights).sum(dim=-1)            # (B, C)
+        max_pool = h.amax(dim=-1)                        # (B, C)
+        return torch.cat([attn_pool, max_pool], dim=-1)  # (B, 2C)
 
 
 class SiameseAkita10kbMultiTask(nn.Module):
     """
-    Multi-scale 1bp motif + 50bp ATAC-preserving Siamese encoder for (B, 5, 10000) anchors:
-      - Stage 1 (1 bp, L=10000): k=15 motif scanner + dilated blocks [1, 2, 4] + direct 1bp motif max-skip
-      - Stage 2 (4 bp, L=2500) : k=9 spacing conv + dilated blocks [1, 2, 4, 8]
-      - Stage 3 (50 bp, L=200) : aligns with 50bp ATAC + injects un-normalized 50bp ATAC skip
-      - Stage 4 (50 bp, L=200) : Akita dilated tower [1, 2, 4, 8, 16] (>10 kb RF)
+    Siamese Akita-style network for 10 kb anchors (1 bp DNA + ATAC) with:
+    - Anchor GC content (computed directly from C+G channels)
+    - Inter-anchor log_distance
+    - Primary classification head (C1-C5)
+    - Secondary auxiliary regression head (continuous scores / fold-changes)
     """
     def __init__(
         self,
-        in_channels=5,
-        hidden_dim=128,
-        num_classes=5,
-        num_reg_targets=3,
-        dropout=0.35,
+        in_channels: int = 5,
+        hidden_dim: int = 128,
+        num_classes: int = 5,
+        num_reg_targets: int = 4,
+        dropout: float = 0.25,
     ):
         super().__init__()
-        c1 = max(48, hidden_dim // 2)         # 1 bp motif channels (64)
-        c2 = max(64, (hidden_dim * 3) // 4)   # 4 bp spacing channels (96)
-        c3 = hidden_dim                       # 50 bp context channels (128)
+        self.encoder = AkitaAnchorEncoder(in_channels=in_channels, hidden_dim=hidden_dim, dropout=dropout)
+        emb_dim = hidden_dim * 2
 
-        # Stage 1: Exact 1 bp motif scanner (DNA + local ATAC)
-        self.stage1_1bp = nn.Sequential(
-            nn.Conv1d(in_channels, c1, kernel_size=15, padding=7, bias=False),
-            *[ResConv1D(c1, kernel_size=7, dilation=d, dropout=dropout * 0.4) for d in (1, 2, 4)],
-            nn.BatchNorm1d(c1),
+        # Context features: [gc_sum, gc_diff, atac_sum, atac_diff, log_distance] -> 5 scalars
+        self.context_mlp = nn.Sequential(
+            nn.Linear(5, 32),
+            nn.LayerNorm(32),
             nn.GELU(),
         )
 
-        # Stage 2: 4 bp motif-pair spacing & orientation
-        self.stage2_4bp = nn.Sequential(
-            nn.MaxPool1d(kernel_size=4, stride=4),
-            nn.Conv1d(c1, c2, kernel_size=9, padding=4, bias=False),
-            *[ResConv1D(c2, kernel_size=7, dilation=d, dropout=dropout * 0.5) for d in (1, 2, 4, 8)],
-            nn.BatchNorm1d(c2),
-            nn.GELU(),
-        )
-
-        # Stage 3: 20 bp -> 50 bp transition (L = 200)
-        self.stage3_to_50bp = nn.Sequential(
-            nn.MaxPool1d(kernel_size=5, stride=5),
-            nn.Conv1d(c2, c3, kernel_size=7, padding=3, bias=False),
-            nn.BatchNorm1d(c3),
-            nn.GELU(),
-            nn.AdaptiveAvgPool1d(200),
-        )
-
-        # Direct 50 bp ATAC residual injection so BatchNorm never washes out summit height
-        self.atac_50bp_proj = nn.Conv1d(1, c3, kernel_size=3, padding=1, bias=False)
-
-        # Stage 4: Akita dilated tower at 50 bp (dilations 1..16 span >10 kb cleanly)
-        self.tower = nn.Sequential(
-            *[ResConv1D(c3, kernel_size=5, dilation=d, dropout=dropout) for d in (1, 2, 4, 8, 16)]
-        )
-        self.tower_norm = nn.Sequential(
-            nn.BatchNorm1d(c3),
-            nn.GELU(),
-        )
-
-        # Anchor pooling: [50bp_mean (c3), 50bp_max (c3), 50bp_attn (c3), 1bp_motif_max (c1)]
-        self.attn_pool = AttentionPool1D(c3)
-        emb_dim = c3 * 3 + c1
-
-        # Symmetric pair fusion: [l + r, |l - r|, l * r, dist]
-        pair_dim = emb_dim * 3 + 1
-        self.head_shared = nn.Sequential(
-            nn.Linear(pair_dim, hidden_dim * 2),
-            nn.LayerNorm(hidden_dim * 2),
+        # Shared trunk: [f_l + f_r (2C), |f_l - f_r| (2C), context (32)] -> 4C + 32
+        fusion_dim = emb_dim * 2 + 32
+        self.shared_trunk = nn.Sequential(
+            nn.Linear(fusion_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
         )
-        self.cls_head = nn.Linear(hidden_dim * 2, num_classes)
-        self.reg_head = nn.Linear(hidden_dim * 2, num_reg_targets) if num_reg_targets > 0 else None
 
-    def encode_anchor(self, x):
-        h1 = self.stage1_1bp(x)                         # (B, c1, 10000)
-        motif_1bp_max = h1.amax(dim=-1)                 # (B, c1) -> preserves sharpest 1bp motif hit
+        # Primary head: class logits (C1-C5)
+        self.cls_head = nn.Linear(hidden_dim, num_classes)
+        # Secondary head: auxiliary continuous score regression
+        self.reg_head = nn.Linear(hidden_dim, num_reg_targets) if num_reg_targets > 0 else None
 
-        h2 = self.stage2_4bp(h1)                        # (B, c2, 2500)
-        h3 = self.stage3_to_50bp(h2)                    # (B, c3, 200)
+    def forward(self, left_x: torch.Tensor, right_x: torch.Tensor, log_distance: torch.Tensor):
+        f_l = self.encoder(left_x)
+        f_r = self.encoder(right_x)
 
-        # Re-inject exact 50bp ATAC signal (channel 4 downsampled 50x -> L=200)
-        atac_50bp = F.avg_pool1d(x[:, 4:5, :], kernel_size=50, stride=50)
-        h3 = h3 + self.atac_50bp_proj(atac_50bp)
+        # Exact whole-anchor GC content from channels 1 (C) and 2 (G)
+        gc_l = left_x[:, 1:3, :].sum(dim=1).mean(dim=-1, keepdim=True)   # (B, 1)
+        gc_r = right_x[:, 1:3, :].sum(dim=1).mean(dim=-1, keepdim=True)  # (B, 1)
 
-        h = self.tower_norm(self.tower(h3))
-        h_mean = h.mean(dim=-1)
-        h_max = h.amax(dim=-1)
-        h_attn = self.attn_pool(h)
-        return torch.cat([h_mean, h_max, h_attn, motif_1bp_max], dim=-1)
+        # Whole-anchor mean ATAC signal from channel 4
+        atac_l = left_x[:, 4, :].mean(dim=-1, keepdim=True)              # (B, 1)
+        atac_r = right_x[:, 4, :].mean(dim=-1, keepdim=True)             # (B, 1)
 
-    def forward(self, l_x, r_x, dist):
-        l_emb = self.encode_anchor(l_x)
-        r_emb = self.encode_anchor(r_x)
+        if log_distance.ndim == 1:
+            log_distance = log_distance.unsqueeze(-1)
 
-        if dist.ndim == 1:
-            dist = dist.unsqueeze(-1)
+        ctx = torch.cat([
+            gc_l + gc_r,
+            torch.abs(gc_l - gc_r),
+            atac_l + atac_r,
+            torch.abs(atac_l - atac_r),
+            log_distance,
+        ], dim=-1)  # (B, 5)
 
-        pair_feat = torch.cat([
-            l_emb + r_emb,
-            torch.abs(l_emb - r_emb),
-            l_emb * r_emb,
-            dist,
-        ], dim=-1)
+        ctx_emb = self.context_mlp(ctx)
+        fused = torch.cat([f_l + f_r, torch.abs(f_l - f_r), ctx_emb], dim=-1)
+        h = self.shared_trunk(fused)
 
-        z = self.head_shared(pair_feat)
-        logits = self.cls_head(z)
-        reg_preds = self.reg_head(z) if self.reg_head is not None else None
-        return logits, reg_preds
+        cls_logits = self.cls_head(h)
+        if self.reg_head is not None:
+            reg_preds = self.reg_head(h)
+            return cls_logits, reg_preds
+        return cls_logits, None
