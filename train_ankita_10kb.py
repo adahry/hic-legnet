@@ -46,11 +46,13 @@ class MultiRes10kbLoopDataset(Dataset):
         l_key = self.left_keys[idx]
         r_key = self.right_keys[idx]
 
-        do_rc_l = self.augment_rc and (np.random.rand() < 0.5)
-        do_rc_r = self.augment_rc and (np.random.rand() < 0.5)
+        # Flip the entire genomic locus together: reverse-complement both anchors AND swap Left <-> Right
+        do_rc = self.augment_rc and (torch.rand(1).item() < 0.5)
 
-        l_arr = self._build_1bp_tensor(self.dna_dict[l_key], self.atac_dict[l_key], do_rc=do_rc_l)
-        r_arr = self._build_1bp_tensor(self.dna_dict[r_key], self.atac_dict[r_key], do_rc=do_rc_r)
+        l_arr = self._build_1bp_tensor(self.dna_dict[l_key], self.atac_dict[l_key], do_rc=do_rc)
+        r_arr = self._build_1bp_tensor(self.dna_dict[r_key], self.atac_dict[r_key], do_rc=do_rc)
+        if do_rc:
+            l_arr, r_arr = r_arr, l_arr
 
         y_reg = self.reg_targets[idx] if self.reg_targets is not None else np.zeros(1, dtype=np.float32)
         return (
