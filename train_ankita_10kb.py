@@ -64,7 +64,7 @@ class MultiRes10kbLoopDataset(Dataset):
         )
 
 
-def compute_cls_metrics(logits, targets, target_names=("C1", "C2", "C3", "C4")):
+def compute_cls_metrics(logits, targets, target_names=("C1", "C2", "C3")):
     preds = np.argmax(logits, axis=1)
     labels = list(range(len(target_names)))
     acc = float(accuracy_score(targets, preds))
@@ -203,13 +203,13 @@ def main():
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=4, pin_memory=True)
 
     # Exact same balanced class weights as original script
-    counts = np.bincount(train_df["label_idx"].values, minlength=4)
-    class_weights = torch.tensor(counts.sum() / (4.0 * counts), dtype=torch.float32, device=device)
+    counts = np.bincount(train_df["label_idx"].values, minlength=3)
+    class_weights = torch.tensor(counts.sum() / (3.0 * counts), dtype=torch.float32, device=device)
 
     model = SiameseAkita10kbMultiTask(
         in_channels=5,
         hidden_dim=args.hidden_dim,
-        num_classes=4,
+        num_classes=3,
         num_reg_targets=num_reg_targets,
         dropout=args.dropout,
     ).to(device)
@@ -225,7 +225,7 @@ def main():
         args=args,
         dist_scaler=dist_scaler,
         reg_cols=candidate_reg_cols if has_reg else [],
-        target_names=["C1", "C2", "C3", "C4"]
+        target_names=["C1", "C2", "C3"]
     )
     wait = 0
 
@@ -301,7 +301,7 @@ def main():
 
         dt = time.time() - t0
         peak_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == "cuda" else 0.0
-        per_cls_str = " ".join([f"{c}:{metrics[f'f1_{c}']:.2f}" for c in ["C1", "C2", "C3", "C4"]])
+        per_cls_str = " ".join([f"{c}:{metrics[f'f1_{c}']:.2f}" for c in ["C1", "C2", "C3"]])
         print(
             f"Epoch {epoch:02d}/{args.epochs:02d} [{dt:.1f}s | {peak_gb:.1f}GB] | "
             f"Loss: {tr_loss:.4f} / {val_loss:.4f} | "
@@ -340,7 +340,7 @@ def main():
     tracker.generate_test_report(test_df, test_logits_arr, test_y_arr, test_metrics)
     print("\n=== HELD-OUT TEST RESULTS (AKITA 10KB 1BP DNA + 50BP ATAC + GC + DIST) ===")
     print(f"Test Accuracy: {test_metrics['acc']:.4f} | Test Macro F1: {test_metrics['macro_f1']:.4f}")
-    for c in ["C1", "C2", "C3", "C4"]:
+    for c in ["C1", "C2", "C3"]:
         print(f"  {c}: Prec={test_metrics[f'prec_{c}']:.4f} | Rec={test_metrics[f'rec_{c}']:.4f} | F1={test_metrics[f'f1_{c}']:.4f}")
 
 

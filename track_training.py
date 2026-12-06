@@ -9,7 +9,7 @@ from sklearn.metrics import confusion_matrix, classification_report
 
 
 class ExperimentTracker:
-    def __init__(self, out_dir, args, dist_scaler=None, reg_cols=None, target_names=("C1", "C2", "C3", "C4")):
+    def __init__(self, out_dir, args, dist_scaler=None, reg_cols=None, target_names=("C1", "C2", "C3")):
         self.out_dir = out_dir
         os.makedirs(self.out_dir, exist_ok=True)
         self.target_names = list(target_names)

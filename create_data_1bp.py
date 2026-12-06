@@ -7,10 +7,10 @@ import pyfaidx
 import pyBigWig
 
 # ---> UPDATE THESE PATHS TO MATCH YOUR MACHINE <---
-CSV_PATH     = "/home/ada_h/hic_mesc_project/data/ipf_new_atac_loops_ward4.csv"
+CSV_PATH     = "/home/ada_h/hic_mesc_project/data/ipf_new_atac_loops_ward3.csv"
 GENOME_FASTA = "/home/ada_h/mESC/reference_genome_mouse/Mus_musculus.GRCm38.dna.primary_assembly.fa"
 ATAC_BW      = "/home/ada_h/hic_mesc_project/data/ATAC_Seq_Merged_NT_minusATP_rpgc.bw"
-OUT_NPZ      = "/home/ada_h/hic_mesc_project/1bp_dna_50bp_atac_10kb_anchors_new_4clusters.npz"
+OUT_NPZ      = "/home/ada_h/hic_mesc_project/1bp_dna_50bp_atac_10kb_anchors_new_3clusters.npz"
 
 SEQ_LEN = 10000  # 1 bp resolution for DNA -> (4, 10000)
 N_BINS  = 200    # 50 bp resolution for ATAC -> (1, 200)
