@@ -106,7 +106,7 @@ class SiameseAkita10kbMultiTask(nn.Module):
         self,
         in_channels: int = 5,
         hidden_dim: int = 128,
-        num_classes: int = 5,
+        num_classes: int = 4,
         num_reg_targets: int = 3,
         dropout: float = 0.25,
     ):
